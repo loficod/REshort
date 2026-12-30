@@ -1,0 +1,33 @@
+# Caché local y artefactos de vídeo
+/data/
+*.mp4
+*.mkv
+*.mov
+*.wav
+*.gguf
+*.bin
+
+# Rust / Tauri
+/src-tauri/target/
+/target/
+/src-tauri/gen/
+
+# Node / Frontend
+/node_modules/
+/dist/
+/.vite/
+
+# Binarios sidecar locales (no subir ejecutables pesados)
+/src-tauri/binaries/*.exe
+/src-tauri/binaries/*.dll
+
+# Entorno y secretos
+.env
+.env.*
+!.env.example
+
+# Sistema / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
