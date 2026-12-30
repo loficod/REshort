@@ -1,15 +1,46 @@
+pub mod commands;
 pub mod editor;
 pub mod hash;
 pub mod ingest;
+pub mod jobs;
 pub mod models;
+pub mod preview;
 pub mod ranker;
 pub mod signals;
 pub mod subtitles;
+pub mod timeline;
 pub mod transcribe;
+
+use commands::{resolve_app_dirs, AppState};
+use jobs::JobManager;
+use preview::PreviewServer;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let preview_server = tauri::async_runtime::block_on(PreviewServer::start())
+        .expect("failed to start local HTTP Range preview server");
+    let (data_root, profiles_root) = resolve_app_dirs();
+
+    let state = AppState {
+        jobs: JobManager::new(),
+        preview_server,
+        data_root,
+        profiles_root,
+    };
+
     tauri::Builder::default()
+        .manage(state)
+        .invoke_handler(tauri::generate_handler![
+            commands::analyze_vod,
+            commands::export_clips,
+            commands::cancel_job,
+            commands::get_cache,
+            commands::prepare_preview,
+            commands::list_profiles,
+            commands::save_profile,
+            commands::pick_file_dialog,
+            commands::pick_folder_dialog,
+        ])
         .run(tauri::generate_context!())
         .expect("error while running ClipForge-RS (REshort)");
 }

@@ -1,0 +1,13 @@
+{
+  "name": "OBS Gamer Top-Right",
+  "template": "split_facecam",
+  "facecam_region": {
+    "x": 0.72,
+    "y": 0.04,
+    "width": 0.26,
+    "height": 0.30
+  },
+  "burn_subtitles": true,
+  "padding_start_ms": 300,
+  "padding_end_ms": 300
+}

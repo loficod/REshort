@@ -1,0 +1,137 @@
+export type AspectRatio = "9:16" | "16:9";
+export type VideoEncoder = "h264_amf" | "hevc_amf" | "av1_amf";
+export type ExportTemplate = "split_facecam" | "blurred_background" | "full16x9";
+
+export interface AudioTrackInfo {
+  stream_index: number;
+  audio_index: number;
+  codec: string;
+  channels: number;
+  sample_rate: number;
+  title: string | null;
+  language: string | null;
+}
+
+export interface VodMetadata {
+  hash: string;
+  source_path: string;
+  file_size_bytes: number;
+  duration_sec: number;
+  width: number;
+  height: number;
+  fps: number;
+  video_codec: string;
+  audio_tracks: AudioTrackInfo[];
+  mic_stream_index: number | null;
+  game_stream_index: number | null;
+}
+
+export interface WordTimestamp {
+  word: string;
+  start_ms: number;
+  end_ms: number;
+}
+
+export interface TranscriptSegment {
+  id: number;
+  start_ms: number;
+  end_ms: number;
+  text: string;
+  words: WordTimestamp[];
+}
+
+export interface ClipCandidate {
+  id: string;
+  title: string;
+  hook: string;
+  reason: string;
+  viral_score: number;
+  start_seg_id: number;
+  end_seg_id: number;
+  aspect_ratio: AspectRatio;
+}
+
+export interface ResolvedClip {
+  candidate: ClipCandidate;
+  start_ms: number;
+  end_ms: number;
+}
+
+export interface FacecamRegion {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface ExportConfig {
+  encoder: VideoEncoder;
+  template: ExportTemplate;
+  aspect_ratio: AspectRatio;
+  burn_subtitles: boolean;
+  facecam_region: FacecamRegion | null;
+  output_dir: string;
+  padding_start_ms: number;
+  padding_end_ms: number;
+}
+
+export interface ToolPaths {
+  ffmpeg_bin: string;
+  ffprobe_bin: string;
+  whisper_bin: string;
+  whisper_model: string;
+  vad_model: string | null;
+  llama_server_bin: string;
+  llama_model: string;
+}
+
+export interface AnalyzeVodResult {
+  job_id: string;
+  metadata: VodMetadata;
+  segments: TranscriptSegment[];
+  clips: ResolvedClip[];
+  cache_dir: string;
+}
+
+export interface CachedVodSummary {
+  hash: string;
+  metadata: VodMetadata;
+  clip_count: number;
+  clips: ResolvedClip[];
+  segments: TranscriptSegment[];
+}
+
+export interface ChannelProfile {
+  name: string;
+  template: ExportTemplate;
+  facecam_region: FacecamRegion;
+  burn_subtitles: boolean;
+  padding_start_ms: number;
+  padding_end_ms: number;
+}
+
+export interface FfmpegProgress {
+  clip_id: string;
+  out_time_ms: number;
+  duration_ms: number;
+  percent: number;
+  speed: string | null;
+  finished: boolean;
+}
+
+export interface JobStatusEvent {
+  job_id: string;
+  state: "queued" | "running" | "completed" | "cancelled" | "failed";
+  stage: string;
+  progress_percent: number;
+  message: string;
+}
+
+export function formatMs(ms: number): string {
+  const safe = Math.max(0, Math.floor(ms));
+  const totalSec = Math.floor(safe / 1000);
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  const tenths = Math.floor((safe % 1000) / 100);
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}.${tenths}`;
+}
