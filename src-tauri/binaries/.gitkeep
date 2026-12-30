@@ -1,0 +1,4 @@
+# Coloca aquí los binarios sidecar locales (no se suben a git):
+# - llama-server.exe (Vulkan)
+# - whisper-cli.exe (Vulkan)
+# - ffmpeg.exe / ffprobe.exe (opcional si no están en PATH)
