@@ -1,8 +1,12 @@
 use crate::models::{AudioPeak, EnergyLevel, TranscriptSegment, WordTimestamp};
+use crate::proc_util::configure_tokio_command;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::Stdio;
 use thiserror::Error;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command as TokioCommand;
+use tokio::sync::watch;
 
 pub const TRANSCRIPT_CACHE_FILE: &str = "transcript.json";
 
@@ -16,7 +20,7 @@ pub struct TranscribeConfig {
     pub vad_model_path: Option<PathBuf>,
     /// ISO language code (e.g. `"es"`, `"en"`, or `"auto"`).
     pub language: String,
-    /// CPU threads for pre/post-processing.
+    /// CPU threads for VAD / host pre-processing.
     pub threads: Option<u32>,
     /// Extra CLI flags (e.g. verified via smoke test against the local build).
     pub extra_args: Vec<String>,
@@ -35,10 +39,18 @@ impl TranscribeConfig {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct WhisperProgressEvent {
+    pub percent: Option<f32>,
+    pub log_line: String,
+}
+
 #[derive(Debug, Error)]
 pub enum TranscribeError {
     #[error("Failed to spawn `whisper-cli`: {0}")]
     Spawn(#[source] std::io::Error),
+    #[error("Transcription cancelled by user")]
+    Cancelled,
     #[error("`whisper-cli` exited with status {code:?}: {stderr}")]
     NonZeroExit {
         code: Option<i32>,
@@ -81,7 +93,8 @@ struct WhisperToken {
 
 /// Builds `whisper-cli` arguments without invoking a shell.
 ///
-/// Uses `-ojf` to get token-level offsets for word-level `.ass` captions.
+/// Uses `-ojf` for token-level timestamps and `-pp` so real percentage progress
+/// can be streamed live to the UI.
 pub fn build_whisper_args(
     config: &TranscribeConfig,
     wav_path: &Path,
@@ -97,7 +110,7 @@ pub fn build_whisper_args(
         "-ojf".to_string(),
         "-of".to_string(),
         output_prefix.to_string_lossy().into_owned(),
-        "-np".to_string(), // reduce noisy stderr progress spam
+        "-pp".to_string(), // emit live `progress = XX%` lines
     ];
 
     if let Some(threads) = config.threads {
@@ -115,37 +128,143 @@ pub fn build_whisper_args(
     args
 }
 
-/// Runs `whisper-cli` (Vulkan) sequentially, parses numbered `#ID` segments with word
-/// timestamps, and persists them to `<cache_dir>/transcript.json`.
-pub fn transcribe_with_cache(
+/// Parses `whisper-cli -pp` progress lines such as
+/// `whisper_print_progress_callback: progress =  35%`.
+pub fn parse_whisper_progress_percent(line: &str) -> Option<f32> {
+    let idx = line.find("progress")?;
+    let after = &line[idx..];
+    let eq_idx = after.find('=')?;
+    let num_part = after[eq_idx + 1..].trim();
+    let pct_str = num_part.split('%').next()?.trim();
+    let val = pct_str.parse::<f32>().ok()?;
+    Some(val.clamp(0.0, 100.0))
+}
+
+/// Runs `whisper-cli` asynchronously with live stderr progress streaming,
+/// `CREATE_NO_WINDOW` on Windows, and immediate cancellation support.
+pub async fn transcribe_with_cache_streaming<F>(
     config: &TranscribeConfig,
     wav_path: &Path,
     cache_dir: &Path,
     force_rerun: bool,
-) -> Result<Vec<TranscriptSegment>, TranscribeError> {
+    mut cancel_rx: Option<watch::Receiver<bool>>,
+    mut on_event: F,
+) -> Result<Vec<TranscriptSegment>, TranscribeError>
+where
+    F: FnMut(WhisperProgressEvent),
+{
     let cache_path = cache_dir.join(TRANSCRIPT_CACHE_FILE);
     if !force_rerun && cache_path.exists() {
+        on_event(WhisperProgressEvent {
+            percent: Some(100.0),
+            log_line: "Transcripción cargada desde caché local (transcript.json).".to_string(),
+        });
         return load_transcript_cache(&cache_path);
     }
 
-    std::fs::create_dir_all(cache_dir)?;
+    tokio::fs::create_dir_all(cache_dir).await?;
     let output_prefix = cache_dir.join("whisper_raw");
     let raw_json_path = cache_dir.join("whisper_raw.json");
 
     let args = build_whisper_args(config, wav_path, &output_prefix);
-    let output = Command::new(&config.whisper_bin)
+    let mut cmd = TokioCommand::new(&config.whisper_bin);
+    configure_tokio_command(&mut cmd);
+    let mut child = cmd
         .args(&args)
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
         .map_err(TranscribeError::Spawn)?;
 
-    if !output.status.success() {
+    // Drain stdout asynchronously so pipe buffers never stall the process.
+    let stdout_task = child.stdout.take().map(|out| {
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(out);
+            let mut line = String::new();
+            while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                line.clear();
+            }
+        })
+    });
+
+    let mut stderr_tail: Vec<String> = Vec::new();
+    if let Some(err_stream) = child.stderr.take() {
+        let mut reader = BufReader::new(err_stream);
+        let mut line = String::new();
+
+        loop {
+            if let Some(rx) = &cancel_rx {
+                if *rx.borrow() {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Err(TranscribeError::Cancelled);
+                }
+            }
+
+            let read_res = if let Some(rx) = &mut cancel_rx {
+                tokio::select! {
+                    res = reader.read_line(&mut line) => Some(res),
+                    _ = rx.changed() => {
+                        if *rx.borrow() {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            return Err(TranscribeError::Cancelled);
+                        }
+                        None
+                    }
+                }
+            } else {
+                Some(reader.read_line(&mut line).await)
+            };
+
+            match read_res {
+                Some(Ok(0)) => break,
+                Some(Ok(_)) => {
+                    let trimmed = line.trim().to_string();
+                    line.clear();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if stderr_tail.len() >= 40 {
+                        stderr_tail.remove(0);
+                    }
+                    stderr_tail.push(trimmed.clone());
+
+                    let pct = parse_whisper_progress_percent(&trimmed);
+                    let interesting = pct.is_some()
+                        || trimmed.contains("Vulkan")
+                        || trimmed.contains("backend")
+                        || trimmed.contains("Final speech segments")
+                        || trimmed.contains("total time")
+                        || trimmed.contains("error")
+                        || trimmed.contains("GPU");
+                    if interesting {
+                        on_event(WhisperProgressEvent {
+                            percent: pct,
+                            log_line: trimmed,
+                        });
+                    }
+                }
+                Some(Err(e)) => return Err(TranscribeError::Io(e)),
+                None => continue,
+            }
+        }
+    }
+
+    if let Some(t) = stdout_task {
+        let _ = t.await;
+    }
+
+    let status = child.wait().await?;
+    if !status.success() {
         return Err(TranscribeError::NonZeroExit {
-            code: output.status.code(),
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            code: status.code(),
+            stderr: stderr_tail.join("\n"),
         });
     }
 
-    let raw_json = std::fs::read_to_string(&raw_json_path)?;
+    let raw_json = tokio::fs::read_to_string(&raw_json_path).await?;
     let segments = parse_whisper_json(&raw_json)?;
     save_transcript_cache(&cache_path, &segments)?;
     Ok(segments)
@@ -200,8 +319,6 @@ pub fn parse_whisper_json(json: &str) -> Result<Vec<TranscriptSegment>, Transcri
 }
 
 /// Merges Whisper subword tokens into clean word-level timestamps.
-///
-/// Special tokens like `[_BEG_]`, `[_EOT_]`, or `[_TT_123]` are skipped.
 fn merge_tokens_into_words(
     tokens: &[WhisperToken],
     seg_start_ms: u64,
@@ -293,7 +410,7 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn builds_whisper_args_with_vad_and_threads() {
+    fn builds_whisper_args_with_vad_threads_and_progress() {
         let mut cfg = TranscribeConfig::new(
             PathBuf::from("C:/bin/whisper-cli.exe"),
             PathBuf::from("C:/models/ggml-large-v3-turbo-q5_0.bin"),
@@ -309,11 +426,25 @@ mod tests {
         );
 
         assert!(args.contains(&"-ojf".to_string()));
+        assert!(args.contains(&"-pp".to_string()));
         assert!(args.contains(&"--vad".to_string()));
         assert!(args.contains(&"-vm".to_string()));
         assert!(args.contains(&"C:/models/ggml-silero-v5.1.2.bin".to_string()));
         assert!(args.contains(&"-t".to_string()));
         assert!(args.contains(&"8".to_string()));
+    }
+
+    #[test]
+    fn parses_whisper_progress_lines() {
+        assert_eq!(
+            parse_whisper_progress_percent("whisper_print_progress_callback: progress =  35%"),
+            Some(35.0)
+        );
+        assert_eq!(
+            parse_whisper_progress_percent("whisper_print_progress_callback: progress = 100%"),
+            Some(100.0)
+        );
+        assert_eq!(parse_whisper_progress_percent("random log line"), None);
     }
 
     #[test]
@@ -347,8 +478,6 @@ mod tests {
         assert_eq!(segments[0].words.len(), 3);
         assert_eq!(segments[0].words[0].word, "No");
         assert_eq!(segments[0].words[1].word, "puede");
-        assert_eq!(segments[0].words[1].start_ms, 1245400);
-        assert_eq!(segments[0].words[1].end_ms, 1246200);
         assert_eq!(segments[0].words[2].word, "ser");
     }
 

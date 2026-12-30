@@ -1,15 +1,17 @@
 use crate::models::{
     AudioPeak, ClipCandidate, ClipSelectionResponse, ResolvedClip, SilenceRange, TranscriptSegment,
 };
+use crate::proc_util::{configure_std_command, configure_tokio_command};
 use crate::transcribe::format_segments_for_llm;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command as StdCommand;
+use std::process::{Command as StdCommand, Stdio};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::process::{Child, Command as TokioCommand};
+use tokio::sync::watch;
 
 pub const CLIPS_CACHE_FILE: &str = "clips.json";
 
@@ -113,6 +115,8 @@ impl Default for MapReduceConfig {
 pub enum RankerError {
     #[error("Failed to spawn `llama-server`: {0}")]
     Spawn(#[source] std::io::Error),
+    #[error("Viral ranking cancelled by user")]
+    Cancelled,
     #[error("`llama-server` smoke test failed (exit {code:?}): {stderr}")]
     SmokeTestFailed { code: Option<i32>, stderr: String },
     #[error("`llama-server` did not become healthy within {0} seconds")]
@@ -155,7 +159,9 @@ pub fn parse_llama_help_flags(help_text: &str) -> LlamaFlagSupport {
 pub fn smoke_test_llama_flags(
     config: &LlamaServerConfig,
 ) -> Result<(LlamaFlagSupport, LlamaServerConfig), RankerError> {
-    let output = StdCommand::new(&config.server_bin)
+    let mut cmd = StdCommand::new(&config.server_bin);
+    configure_std_command(&mut cmd);
+    let output = cmd
         .arg("--help")
         .output()
         .map_err(RankerError::Spawn)?;
@@ -263,8 +269,12 @@ impl LlamaServerHandle {
         request_timeout_secs: u64,
     ) -> Result<Self, RankerError> {
         let args = build_llama_server_args(config);
-        let child = TokioCommand::new(&config.server_bin)
+        let mut cmd = TokioCommand::new(&config.server_bin);
+        configure_tokio_command(&mut cmd);
+        let child = cmd
             .args(&args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
             .map_err(RankerError::Spawn)?;
@@ -671,10 +681,16 @@ fn temporal_overlap_ratio(a_start: u64, a_end: u64, b_start: u64, b_end: u64) ->
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct RankerProgressEvent {
+    pub percent: f32,
+    pub message: String,
+}
+
 /// Runs the full sequential Map-Reduce viral selection pipeline using `llama-server` (Vulkan),
-/// smoke-testing flags first, releasing the server process before returning, and caching results
-/// in `<cache_dir>/clips.json`.
-pub async fn rank_clips_with_cache(
+/// smoke-testing flags first, emitting real per-chunk progress, honoring cancellation,
+/// releasing the server process before returning, and caching results in `<cache_dir>/clips.json`.
+pub async fn rank_clips_with_cache_streaming<F>(
     server_config: &LlamaServerConfig,
     mr_config: &MapReduceConfig,
     segments: &[TranscriptSegment],
@@ -683,9 +699,18 @@ pub async fn rank_clips_with_cache(
     vod_duration_ms: u64,
     cache_dir: &Path,
     force_rerun: bool,
-) -> Result<Vec<ResolvedClip>, RankerError> {
+    cancel_rx: Option<watch::Receiver<bool>>,
+    mut on_progress: F,
+) -> Result<Vec<ResolvedClip>, RankerError>
+where
+    F: FnMut(RankerProgressEvent),
+{
     let cache_path = cache_dir.join(CLIPS_CACHE_FILE);
     if !force_rerun && cache_path.exists() {
+        on_progress(RankerProgressEvent {
+            percent: 100.0,
+            message: "Clips virales cargados desde caché local (clips.json).".to_string(),
+        });
         return load_clips_cache(&cache_path);
     }
 
@@ -694,9 +719,21 @@ pub async fn rank_clips_with_cache(
     }
 
     // 1. Smoke test CLI flags against the local `llama-server` build.
+    on_progress(RankerProgressEvent {
+        percent: 5.0,
+        message: "Verificando flags de llama-server (smoke test Vulkan)...".to_string(),
+    });
     let (_support, sanitized_config) = smoke_test_llama_flags(server_config)?;
 
+    if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+        return Err(RankerError::Cancelled);
+    }
+
     // 2. Start `llama-server` sequentially.
+    on_progress(RankerProgressEvent {
+        percent: 12.0,
+        message: "Cargando modelo LLM en llama-server (Vulkan0 · RX 9060 XT)...".to_string(),
+    });
     let handle = LlamaServerHandle::start(
         &sanitized_config,
         mr_config.startup_timeout_secs,
@@ -706,11 +743,28 @@ pub async fn rank_clips_with_cache(
 
     // 3. Map phase across overlapping 10–12 min chunks.
     let chunks = build_transcript_chunks(segments, mr_config.chunk_duration_ms, mr_config.overlap_ms);
+    let total_chunks = chunks.len().max(1);
     let map_sys = build_map_system_prompt(mr_config.max_clips_per_chunk);
     let mut map_candidates: Vec<ClipCandidate> = Vec::new();
 
     for (idx, chunk) in chunks.iter().enumerate() {
-        let user_prompt = build_map_user_prompt(idx, chunks.len(), chunk, peaks, silences);
+        if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            let _ = handle.stop().await;
+            return Err(RankerError::Cancelled);
+        }
+
+        let pct = 15.0 + ((idx as f32) / (total_chunks as f32)) * 68.0;
+        on_progress(RankerProgressEvent {
+            percent: pct,
+            message: format!(
+                "Map-Reduce: analizando bloque {}/{} ({} candidatos acumulados)...",
+                idx + 1,
+                total_chunks,
+                map_candidates.len()
+            ),
+        });
+
+        let user_prompt = build_map_user_prompt(idx, total_chunks, chunk, peaks, silences);
         let resp = handle
             .request_clip_selection(
                 &map_sys,
@@ -724,6 +778,17 @@ pub async fn rank_clips_with_cache(
 
     // 4. Reduce phase (LLM global ranking when multiple chunks produced candidates).
     let final_candidates = if chunks.len() > 1 && map_candidates.len() > 1 {
+        if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            let _ = handle.stop().await;
+            return Err(RankerError::Cancelled);
+        }
+        on_progress(RankerProgressEvent {
+            percent: 88.0,
+            message: format!(
+                "Fase Reduce: ranking global y deduplicación de {} candidatos...",
+                map_candidates.len()
+            ),
+        });
         let reduce_sys = build_reduce_system_prompt(mr_config.max_final_clips);
         let reduce_user = format!(
             "Candidatos recolectados en fase Map:\n{}",
@@ -748,6 +813,10 @@ pub async fn rank_clips_with_cache(
     };
 
     // 5. Explicitly terminate `llama-server` to free VRAM / GPU queues immediately.
+    on_progress(RankerProgressEvent {
+        percent: 96.0,
+        message: "Liberando llama-server (VRAM) y resolviendo anclas #ID a milisegundos...".to_string(),
+    });
     handle.stop().await?;
 
     // 6. Deterministic `#ID` resolution, clamping, and overlap deduplication in Rust.
@@ -765,7 +834,37 @@ pub async fn rank_clips_with_cache(
     );
 
     save_clips_cache(&cache_path, &deduped)?;
+    on_progress(RankerProgressEvent {
+        percent: 100.0,
+        message: format!("Selección finalizada: {} clips virales listos.", deduped.len()),
+    });
     Ok(deduped)
+}
+
+/// Convenience wrapper without streaming callback.
+pub async fn rank_clips_with_cache(
+    server_config: &LlamaServerConfig,
+    mr_config: &MapReduceConfig,
+    segments: &[TranscriptSegment],
+    peaks: &[AudioPeak],
+    silences: &[SilenceRange],
+    vod_duration_ms: u64,
+    cache_dir: &Path,
+    force_rerun: bool,
+) -> Result<Vec<ResolvedClip>, RankerError> {
+    rank_clips_with_cache_streaming(
+        server_config,
+        mr_config,
+        segments,
+        peaks,
+        silences,
+        vod_duration_ms,
+        cache_dir,
+        force_rerun,
+        None,
+        |_| {},
+    )
+    .await
 }
 
 pub fn load_clips_cache(cache_path: &Path) -> Result<Vec<ResolvedClip>, RankerError> {

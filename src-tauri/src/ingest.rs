@@ -1,5 +1,6 @@
 use crate::hash::{compute_vod_hash, HashError};
 use crate::models::{AudioTrackInfo, VodMetadata};
+use crate::proc_util::configure_std_command;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
@@ -97,7 +98,9 @@ pub fn build_extract_wav_args(
 /// Runs `ffprobe`, detects OBS multitrack audio streams, and computes the fast BLAKE3 hash.
 pub fn probe_vod(ffprobe_bin: &Path, vod_path: &Path) -> Result<VodMetadata, IngestError> {
     let args = build_ffprobe_args(vod_path);
-    let output = Command::new(ffprobe_bin)
+    let mut cmd = Command::new(ffprobe_bin);
+    configure_std_command(&mut cmd);
+    let output = cmd
         .args(&args)
         .output()
         .map_err(|source| IngestError::Spawn {
@@ -293,7 +296,9 @@ pub fn extract_wav_16k_mono(
     }
 
     let args = build_extract_wav_args(vod_path, audio_stream_index, output_wav);
-    let output = Command::new(ffmpeg_bin)
+    let mut cmd = Command::new(ffmpeg_bin);
+    configure_std_command(&mut cmd);
+    let output = cmd
         .args(&args)
         .output()
         .map_err(|source| IngestError::Spawn {

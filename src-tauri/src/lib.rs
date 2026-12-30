@@ -5,6 +5,7 @@ pub mod ingest;
 pub mod jobs;
 pub mod models;
 pub mod preview;
+pub mod proc_util;
 pub mod ranker;
 pub mod signals;
 pub mod subtitles;

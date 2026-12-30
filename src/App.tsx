@@ -19,11 +19,14 @@ import {
   AnalyzeVodResult,
   CachedVodSummary,
   ChannelProfile,
+  ExportBatchProgressEvent,
   ExportConfig,
   ExportTemplate,
   FacecamRegion,
   FfmpegProgress,
+  formatEta,
   JobStatusEvent,
+  PipelineLogEvent,
   ResolvedClip,
   ToolPaths,
   TranscriptSegment,
@@ -75,15 +78,21 @@ export default function App() {
   const [facecam, setFacecam] = useState<FacecamRegion>(DEFAULT_FACECAM);
 
   const [busy, setBusy] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [jobStatus, setJobStatus] = useState<JobStatusEvent | null>(null);
   const [ffmpegProgress, setFfmpegProgress] = useState<FfmpegProgress | null>(null);
+  const [batchProgress, setBatchProgress] = useState<ExportBatchProgressEvent | null>(null);
+  const [logs, setLogs] = useState<Array<{ time: string; stage: string; message: string }>>([]);
+  const [showLogs, setShowLogs] = useState(false);
 
   useEffect(() => {
     if (!isTauriEnv()) return;
 
     let unlistenJob: (() => void) | undefined;
     let unlistenFfmpeg: (() => void) | undefined;
+    let unlistenBatch: (() => void) | undefined;
+    let unlistenLog: (() => void) | undefined;
 
     (async () => {
       unlistenJob = await listen<JobStatusEvent>("job-status", (e) => {
@@ -91,6 +100,19 @@ export default function App() {
       });
       unlistenFfmpeg = await listen<FfmpegProgress>("ffmpeg-progress", (e) => {
         setFfmpegProgress(e.payload);
+      });
+      unlistenBatch = await listen<ExportBatchProgressEvent>(
+        "export-batch-progress",
+        (e) => {
+          setBatchProgress(e.payload);
+        }
+      );
+      unlistenLog = await listen<PipelineLogEvent>("pipeline-log", (e) => {
+        const now = new Date().toLocaleTimeString("es-ES", { hour12: false });
+        setLogs((prev) => [
+          ...prev.slice(-149),
+          { time: now, stage: e.payload.stage, message: e.payload.message },
+        ]);
       });
 
       try {
@@ -108,6 +130,8 @@ export default function App() {
     return () => {
       unlistenJob?.();
       unlistenFfmpeg?.();
+      unlistenBatch?.();
+      unlistenLog?.();
     };
   }, []);
 
@@ -164,6 +188,8 @@ export default function App() {
     setBusy(true);
     setErrorMsg(null);
     setFfmpegProgress(null);
+    setBatchProgress(null);
+    setShowLogs(true);
 
     try {
       const res = await invoke<AnalyzeVodResult>("analyze_vod", {
@@ -221,8 +247,20 @@ export default function App() {
     }
 
     setBusy(true);
+    setExporting(true);
     setErrorMsg(null);
     setFfmpegProgress(null);
+    setBatchProgress({
+      job_id: "",
+      clip_index: 1,
+      total_clips: toExport.length,
+      clip_id: toExport[0].candidate.id,
+      clip_percent: 0,
+      overall_percent: 0,
+      speed: null,
+      eta_seconds: null,
+      finished: false,
+    });
 
     const exportConfig: ExportConfig = {
       encoder,
@@ -251,6 +289,7 @@ export default function App() {
       setErrorMsg(String(err));
     } finally {
       setBusy(false);
+      setExporting(false);
     }
   };
 
@@ -622,9 +661,47 @@ export default function App() {
                 className="flex w-full items-center justify-center gap-2 rounded-lg bg-gradient-to-r from-amber-500 to-orange-500 px-4 py-2.5 text-xs font-bold text-zinc-950 hover:from-amber-400 hover:to-orange-400 disabled:opacity-40 transition-all"
               >
                 <Download className="h-4 w-4" />
-                Exportar {checkedCount} clip{checkedCount === 1 ? "" : "s"} seleccionado
-                {checkedCount === 1 ? "" : "s"}
+                {exporting
+                  ? "Editando y renderizando con AMD AMF..."
+                  : `Exportar ${checkedCount} clip${checkedCount === 1 ? "" : "s"} seleccionado${checkedCount === 1 ? "" : "s"}`}
               </button>
+
+              {(exporting || batchProgress) && (
+                <div className="rounded-lg border border-zinc-800 bg-zinc-950 p-3 space-y-2">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="font-medium text-zinc-200">
+                      {batchProgress?.finished
+                        ? "Edición y exportación completadas"
+                        : `Editando ${batchProgress?.clip_id ?? ""} (${batchProgress?.clip_index ?? 1}/${batchProgress?.total_clips ?? checkedCount})`}
+                    </span>
+                    <span className="font-mono text-amber-400">
+                      ~{(batchProgress?.overall_percent ?? 0).toFixed(0)}%
+                    </span>
+                  </div>
+                  <div className="h-2.5 w-full overflow-hidden rounded-full bg-zinc-800">
+                    <div
+                      className="h-full bg-gradient-to-r from-amber-500 to-emerald-400 transition-all duration-200"
+                      style={{
+                        width: `${Math.max(
+                          0,
+                          Math.min(100, batchProgress?.overall_percent ?? 0)
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between text-[11px] text-zinc-400 font-mono">
+                    <span>
+                      Clip actual: {(batchProgress?.clip_percent ?? 0).toFixed(0)}%
+                      {batchProgress?.speed ? ` · ${batchProgress.speed}` : ""}
+                    </span>
+                    <span>
+                      {batchProgress?.finished
+                        ? "Listo en carpeta de salida"
+                        : formatEta(batchProgress?.eta_seconds ?? null) || "Calculando ETA..."}
+                    </span>
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* OBS Facecam Profile Editor */}
@@ -643,10 +720,41 @@ export default function App() {
         </section>
       </main>
 
+      {showLogs && (
+        <section className="max-h-44 overflow-y-auto border-t border-zinc-800 bg-zinc-950 px-5 py-2.5 font-mono text-[11px]">
+          <div className="mb-1 flex items-center justify-between text-zinc-500">
+            <span>Registro real del proceso (FFmpeg / Whisper Vulkan / llama-server)</span>
+            <button
+              type="button"
+              onClick={() => setLogs([])}
+              className="text-zinc-400 hover:text-zinc-200"
+            >
+              Limpiar
+            </button>
+          </div>
+          {logs.length === 0 ? (
+            <div className="text-zinc-600">Sin eventos todavía...</div>
+          ) : (
+            <div className="space-y-0.5">
+              {logs.map((entry, i) => (
+                <div key={i} className="text-zinc-300">
+                  <span className="text-zinc-600">[{entry.time}]</span>{" "}
+                  <span className="text-amber-400">[{entry.stage}]</span> {entry.message}
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
       <ProgressBar
         jobStatus={jobStatus}
         ffmpegProgress={ffmpegProgress}
+        batchProgress={batchProgress}
         busy={busy}
+        logCount={logs.length}
+        showLogs={showLogs}
+        onToggleLogs={() => setShowLogs((v) => !v)}
         onCancel={handleCancel}
       />
     </div>

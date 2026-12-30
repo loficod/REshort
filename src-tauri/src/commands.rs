@@ -5,12 +5,14 @@ use crate::jobs::{JobManager, JobState, JobStatusEvent};
 use crate::models::{ExportConfig, ResolvedClip, SignalsReport, TranscriptSegment, VodMetadata};
 use crate::preview::{remux_preview_segment, PreviewServer};
 use crate::ranker::{
-    load_clips_cache, rank_clips_with_cache, LlamaServerConfig, MapReduceConfig,
+    load_clips_cache, rank_clips_with_cache_streaming, LlamaServerConfig, MapReduceConfig,
 };
 use crate::signals::{build_signals_report, SignalsConfig};
 use crate::subtitles::{write_ass_file, SubtitleConfig};
 use crate::timeline::ChannelProfile;
-use crate::transcribe::{load_transcript_cache, transcribe_with_cache, TranscribeConfig};
+use crate::transcribe::{
+    load_transcript_cache, transcribe_with_cache_streaming, TranscribeConfig,
+};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter, State};
@@ -94,6 +96,25 @@ pub struct CachedVodSummary {
     pub segments: Vec<TranscriptSegment>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PipelineLogEvent {
+    pub stage: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportBatchProgressEvent {
+    pub job_id: String,
+    pub clip_index: usize,
+    pub total_clips: usize,
+    pub clip_id: String,
+    pub clip_percent: f32,
+    pub overall_percent: f32,
+    pub speed: Option<String>,
+    pub eta_seconds: Option<f64>,
+    pub finished: bool,
+}
+
 fn emit_job_status(
     app: &AppHandle,
     job_id: Uuid,
@@ -102,14 +123,58 @@ fn emit_job_status(
     progress_percent: f32,
     message: impl Into<String>,
 ) {
+    let msg = message.into();
     let payload = JobStatusEvent {
         job_id: job_id.to_string(),
         state,
         stage: stage.to_string(),
         progress_percent,
-        message: message.into(),
+        message: msg.clone(),
     };
     let _ = app.emit("job-status", payload);
+}
+
+fn emit_log(app: &AppHandle, stage: &str, message: impl Into<String>) {
+    let _ = app.emit(
+        "pipeline-log",
+        PipelineLogEvent {
+            stage: stage.to_string(),
+            message: message.into(),
+        },
+    );
+}
+
+fn validate_required_paths(tools: &ToolPaths) -> Result<(), String> {
+    let checks = [
+        ("Binario whisper-cli", &tools.whisper_bin),
+        ("Modelo Whisper GGML", &tools.whisper_model),
+        ("Binario llama-server", &tools.llama_server_bin),
+        ("Modelo LLM GGUF", &tools.llama_model),
+    ];
+    for (label, path) in checks {
+        if !path.exists() {
+            return Err(format!(
+                "No se encontró {label} en `{}`. Verifica la ruta en 'Sidecars y Modelos'.",
+                path.display()
+            ));
+        }
+    }
+    if let Some(vad) = &tools.vad_model {
+        if !vad.exists() {
+            return Err(format!(
+                "No se encontró el modelo Silero VAD en `{}`.",
+                vad.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Parses FFmpeg speed strings like `"6.42x"` into a numeric multiplier.
+fn parse_ffmpeg_speed(speed: Option<&str>) -> Option<f64> {
+    let raw = speed?.trim().trim_end_matches('x');
+    let v = raw.parse::<f64>().ok()?;
+    if v > 0.01 { Some(v) } else { None }
 }
 
 #[tauri::command]
@@ -118,16 +183,19 @@ pub async fn analyze_vod(
     state: State<'_, AppState>,
     req: AnalyzeVodRequest,
 ) -> Result<AnalyzeVodResult, String> {
+    validate_required_paths(&req.tools)?;
+
     let (job_id, cancel_rx) = state.jobs.create_job().await;
     let _gpu_permit = state.jobs.acquire_gpu_slot().await;
     state.jobs.set_state(job_id, JobState::Running).await;
 
+    emit_log(&app, "ingest", format!("Iniciando análisis de {}", req.vod_path.display()));
     emit_job_status(
         &app,
         job_id,
         JobState::Running,
         "ingest",
-        5.0,
+        4.0,
         "Analizando pistas OBS y calculando huella BLAKE3...",
     );
 
@@ -138,12 +206,25 @@ pub async fn analyze_vod(
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
 
+    emit_log(
+        &app,
+        "ingest",
+        format!(
+            "VOD {}x{} · {:.0} fps · {:.1} min · {} pista(s) audio · hash {}",
+            metadata.width,
+            metadata.height,
+            metadata.fps,
+            metadata.duration_sec / 60.0,
+            metadata.audio_tracks.len(),
+            &metadata.hash[..12]
+        ),
+    );
+
     let cache_dir = cache_dir_for_hash(&state.data_root, &metadata.hash);
     tokio::fs::create_dir_all(&cache_dir)
         .await
         .map_err(|e| e.to_string())?;
 
-    // Persist metadata for cache browsing.
     let meta_path = cache_dir.join("metadata.json");
     let meta_json = serde_json::to_string_pretty(&metadata).map_err(|e| e.to_string())?;
     tokio::fs::write(&meta_path, meta_json)
@@ -155,14 +236,14 @@ pub async fn analyze_vod(
         return Err("Trabajo cancelado por el usuario".to_string());
     }
 
-    // Extract WAV 16 kHz mono for mic track (and signals).
+    // Stage 1b: Extract WAV 16 kHz mono and compute RMS/silences.
     emit_job_status(
         &app,
         job_id,
         JobState::Running,
         "audio",
-        18.0,
-        "Extrayendo pista de audio WAV 16 kHz mono y calculando picos RMS...",
+        12.0,
+        "Extrayendo audio WAV 16 kHz mono (FFmpeg)...",
     );
 
     let mic_stream = req
@@ -180,13 +261,26 @@ pub async fn analyze_vod(
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
+        emit_log(&app, "audio", format!("Audio extraído de pista 0:{mic_stream} -> mic_16k.wav"));
+    } else {
+        emit_log(&app, "audio", "Reutilizando mic_16k.wav en caché local.");
     }
+
+    emit_job_status(
+        &app,
+        job_id,
+        JobState::Running,
+        "audio",
+        20.0,
+        "Calculando picos RMS y silencios en Rust puro...",
+    );
 
     let signals_path = cache_dir.join("signals.json");
     let signals = if !req.force_rerun && signals_path.exists() {
         let raw = tokio::fs::read_to_string(&signals_path)
             .await
             .map_err(|e| e.to_string())?;
+        emit_log(&app, "audio", "Señales RMS/silencios cargadas desde caché local.");
         serde_json::from_str(&raw).map_err(|e| e.to_string())?
     } else {
         let wav_clone = mic_wav.clone();
@@ -205,6 +299,15 @@ pub async fn analyze_vod(
         tokio::fs::write(&signals_path, json)
             .await
             .map_err(|e| e.to_string())?;
+        emit_log(
+            &app,
+            "audio",
+            format!(
+                "Señales listas: {} ventanas RMS, {} silencios largos (>1.5s).",
+                report.peaks.len(),
+                report.silences.len()
+            ),
+        );
         report
     };
 
@@ -213,14 +316,14 @@ pub async fn analyze_vod(
         return Err("Trabajo cancelado por el usuario".to_string());
     }
 
-    // Stage 2: Whisper Vulkan transcription (exits process before LLM starts).
+    // Stage 2: Whisper Vulkan transcription with REAL streaming progress (25% -> 68%).
     emit_job_status(
         &app,
         job_id,
         JobState::Running,
         "transcribe",
-        42.0,
-        "Transcribiendo voz con Silero VAD + whisper-cli (Vulkan)...",
+        25.0,
+        "Iniciando Silero VAD + whisper-cli (Vulkan GPU)...",
     );
 
     let mut t_cfg = TranscribeConfig::new(req.tools.whisper_bin.clone(), req.tools.whisper_model.clone());
@@ -231,34 +334,56 @@ pub async fn analyze_vod(
         req.language.clone()
     };
 
-    let wav_for_stt = mic_wav.clone();
-    let cache_for_stt = cache_dir.clone();
-    let force_stt = req.force_rerun;
-    let segments = tokio::task::spawn_blocking(move || {
-        transcribe_with_cache(&t_cfg, &wav_for_stt, &cache_for_stt, force_stt)
-    })
+    let app_for_stt = app.clone();
+    let segments = transcribe_with_cache_streaming(
+        &t_cfg,
+        &mic_wav,
+        &cache_dir,
+        req.force_rerun,
+        Some(cancel_rx.clone()),
+        move |ev| {
+            emit_log(&app_for_stt, "transcribe", &ev.log_line);
+            if let Some(w_pct) = ev.percent {
+                let mapped = 25.0 + (w_pct / 100.0) * 43.0; // 25%..68%
+                emit_job_status(
+                    &app_for_stt,
+                    job_id,
+                    JobState::Running,
+                    "transcribe",
+                    mapped,
+                    format!("Transcribiendo voz con Whisper Vulkan · {w_pct:.0}%"),
+                );
+            }
+        },
+    )
     .await
-    .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
+
+    emit_log(
+        &app,
+        "transcribe",
+        format!("Transcripción completada: {} segmentos numerados (#1..#{}).", segments.len(), segments.len()),
+    );
 
     if *cancel_rx.borrow() {
         state.jobs.set_state(job_id, JobState::Cancelled).await;
         return Err("Trabajo cancelado por el usuario".to_string());
     }
 
-    // Stage 3: Map-Reduce Viral Selection via llama-server (Vulkan), then stop server.
+    // Stage 3: Map-Reduce Viral Selection via llama-server (Vulkan), streaming 68% -> 99%.
     emit_job_status(
         &app,
         job_id,
         JobState::Running,
         "rank",
-        72.0,
-        "Seleccionando clips virales con llama-server (Vulkan Map-Reduce)...",
+        68.0,
+        "Arrancando llama-server (Vulkan0 · RX 9060 XT)...",
     );
 
     let llama_cfg = LlamaServerConfig::new(req.tools.llama_server_bin, req.tools.llama_model);
     let vod_duration_ms = (metadata.duration_sec.max(0.0) * 1000.0).round() as u64;
-    let clips = rank_clips_with_cache(
+    let app_for_rank = app.clone();
+    let clips = rank_clips_with_cache_streaming(
         &llama_cfg,
         &MapReduceConfig::default(),
         &segments,
@@ -267,11 +392,25 @@ pub async fn analyze_vod(
         vod_duration_ms,
         &cache_dir,
         req.force_rerun,
+        Some(cancel_rx.clone()),
+        move |ev| {
+            emit_log(&app_for_rank, "rank", &ev.message);
+            let mapped = 68.0 + (ev.percent / 100.0) * 30.0; // 68%..98%
+            emit_job_status(
+                &app_for_rank,
+                job_id,
+                JobState::Running,
+                "rank",
+                mapped,
+                ev.message,
+            );
+        },
     )
     .await
     .map_err(|e| e.to_string())?;
 
     state.jobs.set_state(job_id, JobState::Completed).await;
+    emit_log(&app, "done", format!("Pipeline finalizado: {} clips virales detectados.", clips.len()));
     emit_job_status(
         &app,
         job_id,
@@ -307,6 +446,24 @@ pub async fn export_clips(
     let mut exported_files = Vec::new();
     let total = req.clips.len().max(1);
 
+    let total_batch_ms: u64 = req
+        .clips
+        .iter()
+        .map(|c| c.end_ms.saturating_sub(c.start_ms))
+        .sum::<u64>()
+        .max(1);
+    let mut completed_ms: u64 = 0;
+
+    emit_log(
+        &app,
+        "export",
+        format!(
+            "Iniciando exportación por lotes de {} clip(s) con {}...",
+            req.clips.len(),
+            req.config.encoder.ffmpeg_name()
+        ),
+    );
+
     for (idx, clip) in req.clips.iter().enumerate() {
         if *cancel_rx.borrow() {
             state.jobs.set_state(job_id, JobState::Cancelled).await;
@@ -314,14 +471,15 @@ pub async fn export_clips(
             return Err("Exportación cancelada por el usuario".to_string());
         }
 
-        let overall_pct = (idx as f32 / total as f32) * 100.0;
+        let clip_dur_ms = clip.end_ms.saturating_sub(clip.start_ms);
+        let base_overall_pct = (completed_ms as f64 / total_batch_ms as f64 * 100.0) as f32;
         emit_job_status(
             &app,
             job_id,
             JobState::Running,
             "export",
-            overall_pct,
-            format!("Exportando {} ({}/{})...", clip.candidate.id, idx + 1, total),
+            base_overall_pct,
+            format!("Editando y exportando {} ({}/{})...", clip.candidate.id, idx + 1, total),
         );
 
         let ass_path = if req.config.burn_subtitles {
@@ -341,6 +499,8 @@ pub async fn export_clips(
         };
 
         let app_clone = app.clone();
+        let job_id_str = job_id.to_string();
+        let done_before = completed_ms;
         let out_file = export_clip(
             &ffmpeg_bin,
             &req.vod_path,
@@ -350,14 +510,52 @@ pub async fn export_clips(
             req.audio_stream_index,
             Some(cancel_rx.clone()),
             move |progress: FfmpegProgress| {
-                let _ = app_clone.emit("ffmpeg-progress", progress);
+                let processed_total_ms = done_before.saturating_add(progress.out_time_ms.min(clip_dur_ms));
+                let overall_percent =
+                    ((processed_total_ms as f64 / total_batch_ms as f64) * 100.0).clamp(0.0, 100.0) as f32;
+                let remaining_video_sec = total_batch_ms.saturating_sub(processed_total_ms) as f64 / 1000.0;
+                let eta_seconds = parse_ffmpeg_speed(progress.speed.as_deref())
+                    .map(|spd| remaining_video_sec / spd);
+
+                let _ = app_clone.emit("ffmpeg-progress", progress.clone());
+                let _ = app_clone.emit(
+                    "export-batch-progress",
+                    ExportBatchProgressEvent {
+                        job_id: job_id_str.clone(),
+                        clip_index: idx + 1,
+                        total_clips: total,
+                        clip_id: progress.clip_id,
+                        clip_percent: progress.percent,
+                        overall_percent,
+                        speed: progress.speed,
+                        eta_seconds,
+                        finished: false,
+                    },
+                );
             },
         )
         .await
         .map_err(|e| e.to_string())?;
 
+        completed_ms = completed_ms.saturating_add(clip_dur_ms);
+        emit_log(&app, "export", format!("Exportado: {}", out_file.display()));
         exported_files.push(out_file);
     }
+
+    let _ = app.emit(
+        "export-batch-progress",
+        ExportBatchProgressEvent {
+            job_id: job_id.to_string(),
+            clip_index: total,
+            total_clips: total,
+            clip_id: "completado".to_string(),
+            clip_percent: 100.0,
+            overall_percent: 100.0,
+            speed: None,
+            eta_seconds: Some(0.0),
+            finished: true,
+        },
+    );
 
     state.jobs.set_state(job_id, JobState::Completed).await;
     emit_job_status(

@@ -127,6 +127,32 @@ export interface JobStatusEvent {
   message: string;
 }
 
+export interface PipelineLogEvent {
+  stage: string;
+  message: string;
+}
+
+export interface ExportBatchProgressEvent {
+  job_id: string;
+  clip_index: number;
+  total_clips: number;
+  clip_id: string;
+  clip_percent: number;
+  overall_percent: number;
+  speed: string | null;
+  eta_seconds: number | null;
+  finished: boolean;
+}
+
+export function formatEta(seconds: number | null): string {
+  if (seconds === null || !Number.isFinite(seconds) || seconds <= 0) return "";
+  const s = Math.ceil(seconds);
+  if (s < 60) return `~${s}s restantes`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `~${m}m ${rem}s restantes`;
+}
+
 export function formatMs(ms: number): string {
   const safe = Math.max(0, Math.floor(ms));
   const totalSec = Math.floor(safe / 1000);

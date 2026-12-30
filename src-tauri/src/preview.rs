@@ -1,3 +1,4 @@
+use crate::proc_util::configure_tokio_command;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -74,7 +75,9 @@ pub async fn remux_preview_segment(
     }
 
     let args = build_preview_remux_args(vod_path, start_ms, end_ms, &output_mp4)?;
-    let output = Command::new(ffmpeg_bin)
+    let mut cmd = Command::new(ffmpeg_bin);
+    configure_tokio_command(&mut cmd);
+    let output = cmd
         .args(&args)
         .output()
         .await

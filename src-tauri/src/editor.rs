@@ -1,4 +1,5 @@
 use crate::models::{ExportConfig, ExportTemplate, FacecamRegion, ResolvedClip, VideoEncoder};
+use crate::proc_util::configure_tokio_command;
 use crate::subtitles::escape_ffmpeg_ass_path;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -321,7 +322,9 @@ where
         &output_mp4,
     )?;
 
-    let mut child = Command::new(ffmpeg_bin)
+    let mut cmd = Command::new(ffmpeg_bin);
+    configure_tokio_command(&mut cmd);
+    let mut child = cmd
         .args(&args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
