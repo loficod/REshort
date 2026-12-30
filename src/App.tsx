@@ -382,7 +382,8 @@ export default function App() {
         setSegments((prev) =>
           prev.map((seg) => {
             const patched = patchMap.get(seg.id);
-            return patched ? { ...seg, text: patched } : seg;
+            // Clear stale raw word tokens so the AI-polished wording & punctuation render in .ass
+            return patched ? { ...seg, text: patched, words: [] } : seg;
           })
         );
       }

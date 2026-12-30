@@ -1,4 +1,5 @@
 use crate::models::{SubtitleStylePreset, TranscriptSegment, WordTimestamp};
+use crate::transcribe::normalize_word_timestamps_to_segment;
 use std::collections::HashSet;
 use std::path::Path;
 use thiserror::Error;
@@ -119,7 +120,7 @@ impl SubtitleConfig {
     pub fn build_ass_header(&self) -> String {
         let style_line = match self.preset {
             SubtitleStylePreset::HormoziPop => {
-                "Style: HormoziPop,Montserrat ExtraBold,88,&H00FFFFFF,&H0018D4FF,&H00000000,&H90000000,-1,0,0,0,100,100,0,0,1,8,4,2,60,60,360,1"
+                "Style: HormoziPop,Arial Black,84,&H00FFFFFF,&H0018D4FF,&H00000000,&H90000000,-1,0,0,0,100,100,0,0,1,8,4,2,60,60,360,1"
             }
             SubtitleStylePreset::AppleGlass => {
                 "Style: AppleGlass,Segoe UI Semibold,74,&H00F8F8FA,&H00FFE664,&H3010141C,&H70000000,-1,0,0,0,100,100,0.5,0,1,4,3,2,70,70,370,1"
@@ -128,7 +129,7 @@ impl SubtitleConfig {
                 "Style: NeonGamer,Impact,88,&H00FFFFFF,&H00B84DFF,&H001A0826,&H96280044,-1,0,0,0,100,100,1,0,1,7,4,2,60,60,360,1"
             }
             SubtitleStylePreset::FireHype => {
-                "Style: FireHype,Montserrat ExtraBold,90,&H00FFFFFF,&H00387BFF,&H00080814,&H96001038,-1,0,0,0,100,100,0,0,1,8,5,2,56,56,355,1"
+                "Style: FireHype,Arial Black,86,&H00FFFFFF,&H00387BFF,&H00080814,&H96001038,-1,0,0,0,100,100,0,0,1,8,5,2,56,56,355,1"
             }
             SubtitleStylePreset::MinimalPro => {
                 "Style: MinimalPro,Segoe UI Semibold,64,&H00FFFFFF,&H00FFFFFF,&HAA0A0C12,&HAA0A0C12,-1,0,0,0,100,100,0,0,3,16,0,2,80,80,360,1"
@@ -216,7 +217,11 @@ pub fn collect_clip_words(
         }
 
         if !seg.words.is_empty() {
-            for w in &seg.words {
+            // Remap VAD-compressed token offsets onto the real segment timeline
+            // (also transparently repairs already-cached transcript.json files).
+            let aligned_words =
+                normalize_word_timestamps_to_segment(seg.words.clone(), seg.start_ms, seg.end_ms);
+            for w in &aligned_words {
                 if w.end_ms <= clip_start_ms || w.start_ms >= clip_end_ms {
                     continue;
                 }
@@ -503,6 +508,47 @@ mod tests {
         let glass_ass = generate_ass_for_clip(&segments, 10_000, 12_000, &glass, None);
         assert!(glass_ass.contains("Style: AppleGlass"));
         assert!(glass_ass.contains("puede")); // preserves natural case
+    }
+
+    #[test]
+    fn remaps_vad_compressed_word_offsets_to_real_vod_timeline() {
+        // Real bug reproduction from whisper.cpp --vad:
+        // Segment is at 3,522,310..3,524,870 ms, but token offsets are in VAD time 849,200..850,200 ms.
+        let segments = vec![TranscriptSegment {
+            id: 536,
+            start_ms: 3_522_310,
+            end_ms: 3_524_870,
+            text: "Me mata, wey.".to_string(),
+            words: vec![
+                WordTimestamp {
+                    word: "Me".to_string(),
+                    start_ms: 849_200,
+                    end_ms: 849_340,
+                },
+                WordTimestamp {
+                    word: "mata,".to_string(),
+                    start_ms: 849_340,
+                    end_ms: 849_760,
+                },
+                WordTimestamp {
+                    word: "wey.".to_string(),
+                    start_ms: 849_760,
+                    end_ms: 850_200,
+                },
+            ],
+        }];
+
+        let ass = generate_ass_for_clip(
+            &segments,
+            3_522_010,
+            3_525_170,
+            &SubtitleConfig::from_preset(SubtitleStylePreset::NeonGamer),
+            None,
+        );
+        assert!(ass.contains("Dialogue: 0,0:00:00.30,"));
+        assert!(ass.contains("ME"));
+        assert!(ass.contains("MATA,"));
+        assert!(ass.contains("WEY."));
     }
 
     #[test]

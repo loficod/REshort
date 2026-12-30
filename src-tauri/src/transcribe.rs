@@ -355,6 +355,52 @@ fn merge_tokens_into_words(
         }
     }
 
+    let words = normalize_word_timestamps_to_segment(words, seg_start_ms, seg_end_ms);
+    words
+}
+
+/// Remaps word timestamps into `[seg_start_ms, seg_end_ms]` when `whisper.cpp --vad`
+/// emits token offsets in VAD-compressed time while segment offsets are in real VOD time.
+pub fn normalize_word_timestamps_to_segment(
+    mut words: Vec<WordTimestamp>,
+    seg_start_ms: u64,
+    seg_end_ms: u64,
+) -> Vec<WordTimestamp> {
+    if words.is_empty() || seg_end_ms <= seg_start_ms {
+        return words;
+    }
+
+    let w_min = words.iter().map(|w| w.start_ms).min().unwrap_or(0);
+    let w_max = words.iter().map(|w| w.end_ms).max().unwrap_or(0);
+
+    // Already aligned with segment timeline (within a small tolerance).
+    let tolerance_ms = 750u64;
+    if w_min >= seg_start_ms.saturating_sub(tolerance_ms)
+        && w_max <= seg_end_ms.saturating_add(tolerance_ms)
+    {
+        return words;
+    }
+
+    let seg_span = seg_end_ms.saturating_sub(seg_start_ms);
+    let word_span = w_max.saturating_sub(w_min);
+    let count = words.len() as u64;
+
+    if word_span == 0 {
+        for (idx, w) in words.iter_mut().enumerate() {
+            w.start_ms = seg_start_ms + (seg_span * idx as u64) / count;
+            w.end_ms = seg_start_ms + (seg_span * (idx as u64 + 1)) / count;
+        }
+    } else {
+        for w in &mut words {
+            let rel_s = w.start_ms.saturating_sub(w_min);
+            let rel_e = w.end_ms.saturating_sub(w_min).max(rel_s);
+            let mapped_s = seg_start_ms + (rel_s.saturating_mul(seg_span)) / word_span;
+            let mapped_e = seg_start_ms + (rel_e.saturating_mul(seg_span)) / word_span;
+            w.start_ms = mapped_s.min(seg_end_ms);
+            w.end_ms = mapped_e.max(w.start_ms).min(seg_end_ms);
+        }
+    }
+
     words
 }
 
