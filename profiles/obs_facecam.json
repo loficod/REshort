@@ -1,0 +1,13 @@
+{
+  "name": "OBS Facecam",
+  "template": "split_facecam",
+  "facecam_region": {
+    "x": 0.03,
+    "y": 0.04,
+    "width": 0.26,
+    "height": 0.3
+  },
+  "burn_subtitles": true,
+  "padding_start_ms": 300,
+  "padding_end_ms": 300
+}

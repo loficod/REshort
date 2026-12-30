@@ -2,6 +2,99 @@
 
 @layer base {
   body {
-    font-family: Inter, "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Segoe UI",
+      Inter, system-ui, sans-serif;
+    background-color: #06070c;
+    color: #f4f5f8;
+    overflow: hidden;
   }
+
+  /* Slim Apple-style scrollbars */
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.14);
+    border-radius: 999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(255, 255, 255, 0.28);
+  }
+}
+
+/* Apple Liquid Glass surface primitives */
+.liquid-backdrop {
+  background:
+    radial-gradient(60% 55% at 12% 8%, rgba(56, 128, 255, 0.17), transparent 65%),
+    radial-gradient(50% 50% at 88% 12%, rgba(255, 146, 62, 0.14), transparent 65%),
+    radial-gradient(55% 55% at 50% 96%, rgba(168, 85, 247, 0.12), transparent 68%),
+    #06070c;
+}
+
+.liquid-glass {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.085) 0%,
+    rgba(255, 255, 255, 0.032) 100%
+  );
+  backdrop-filter: blur(26px) saturate(165%);
+  -webkit-backdrop-filter: blur(26px) saturate(165%);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    0 18px 42px -16px rgba(0, 0, 0, 0.65);
+}
+
+.liquid-glass-soft {
+  background: rgba(18, 21, 32, 0.52);
+  backdrop-filter: blur(20px) saturate(150%);
+  -webkit-backdrop-filter: blur(20px) saturate(150%);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09);
+}
+
+.liquid-pill {
+  background: rgba(255, 255, 255, 0.07);
+  backdrop-filter: blur(18px) saturate(160%);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+}
+
+.liquid-btn-primary {
+  background: linear-gradient(135deg, #ffb454 0%, #ff7b39 55%, #ff5864 100%);
+  color: #0b0c10;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.45),
+    0 10px 28px -8px rgba(255, 130, 62, 0.6);
+}
+
+.liquid-btn-primary:hover:not(:disabled) {
+  filter: brightness(1.07);
+  transform: translateY(-0.5px);
+}
+
+/* Custom sleek range slider */
+input[type="range"].liquid-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  outline: none;
+}
+
+input[type="range"].liquid-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 15px;
+  height: 15px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, #ffffff 0%, #e5e7eb 100%);
+  border: 1px solid rgba(255, 255, 255, 0.8);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+  cursor: pointer;
 }

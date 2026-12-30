@@ -73,11 +73,24 @@ pub fn build_filter_complex(
     match template {
         ExportTemplate::SplitFacecam => {
             let fc = clamp_facecam(facecam.unwrap_or_else(default_facecam_region));
-            // Top 1080x640 = facecam, Bottom 1080x1280 = center gameplay -> 1080x1920
+            // Top 1080x640 = facecam, Bottom 1080x1280 = center-cropped gameplay -> 1080x1920
             format!(
                 "[0:v]split=2[src_cam][src_game];\
                  [src_cam]crop=iw*{:.4}:ih*{:.4}:iw*{:.4}:ih*{:.4},scale=1080:640:force_original_aspect_ratio=increase,crop=1080:640[top];\
                  [src_game]scale=1080:1280:force_original_aspect_ratio=increase,crop=1080:1280[bot];\
+                 [top][bot]vstack=inputs=2{ass_suffix}[vout]",
+                fc.width, fc.height, fc.x, fc.y
+            )
+        }
+        ExportTemplate::SplitFacecamBlurred => {
+            let fc = clamp_facecam(facecam.unwrap_or_else(default_facecam_region));
+            // Top 1080x640 = facecam, Bottom 1080x1280 = full 16:9 gameplay centered over blurred fill
+            format!(
+                "[0:v]split=3[src_cam][src_bg][src_fg];\
+                 [src_cam]crop=iw*{:.4}:ih*{:.4}:iw*{:.4}:ih*{:.4},scale=1080:640:force_original_aspect_ratio=increase,crop=1080:640[top];\
+                 [src_bg]scale=1080:1280:force_original_aspect_ratio=increase,crop=1080:1280,boxblur=22:5[bot_blur];\
+                 [src_fg]scale=1080:-2[bot_fg];\
+                 [bot_blur][bot_fg]overlay=(W-w)/2:(H-h)/2[bot];\
                  [top][bot]vstack=inputs=2{ass_suffix}[vout]",
                 fc.width, fc.height, fc.x, fc.y
             )
@@ -435,6 +448,8 @@ mod tests {
             template,
             aspect_ratio: AspectRatio::Vertical9x16,
             burn_subtitles: true,
+            subtitle_preset: crate::models::SubtitleStylePreset::HormoziPop,
+            emphasis_words: Vec::new(),
             facecam_region: Some(FacecamRegion {
                 x: 0.70,
                 y: 0.05,
@@ -465,10 +480,15 @@ mod tests {
     }
 
     #[test]
-    fn builds_blurred_background_and_full_16x9_filters() {
+    fn builds_blurred_background_split_blurred_and_full_16x9_filters() {
         let blur = build_filter_complex(ExportTemplate::BlurredBackground, None, None);
         assert!(blur.contains("boxblur=20:5"));
         assert!(blur.contains("overlay=(W-w)/2:(H-h)/2[vout]"));
+
+        let split_blur = build_filter_complex(ExportTemplate::SplitFacecamBlurred, None, None);
+        assert!(split_blur.contains("split=3[src_cam][src_bg][src_fg]"));
+        assert!(split_blur.contains("boxblur=22:5[bot_blur]"));
+        assert!(split_blur.contains("vstack=inputs=2[vout]"));
 
         let full = build_filter_complex(ExportTemplate::Full16x9, None, None);
         assert!(full.contains("scale=1920:1080"));

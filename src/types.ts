@@ -1,6 +1,17 @@
 export type AspectRatio = "9:16" | "16:9";
 export type VideoEncoder = "h264_amf" | "hevc_amf" | "av1_amf";
-export type ExportTemplate = "split_facecam" | "blurred_background" | "full16x9";
+export type ExportTemplate =
+  | "split_facecam"
+  | "split_facecam_blurred"
+  | "blurred_background"
+  | "full16x9";
+
+export type SubtitleStylePreset =
+  | "hormozi_pop"
+  | "apple_glass"
+  | "neon_gamer"
+  | "fire_hype"
+  | "minimal_pro";
 
 export interface AudioTrackInfo {
   stream_index: number;
@@ -24,6 +35,12 @@ export interface VodMetadata {
   audio_tracks: AudioTrackInfo[];
   mic_stream_index: number | null;
   game_stream_index: number | null;
+}
+
+export interface InspectVodResult {
+  metadata: VodMetadata;
+  frame_url: string;
+  frame_time_sec: number;
 }
 
 export interface WordTimestamp {
@@ -69,6 +86,8 @@ export interface ExportConfig {
   template: ExportTemplate;
   aspect_ratio: AspectRatio;
   burn_subtitles: boolean;
+  subtitle_preset: SubtitleStylePreset;
+  emphasis_words: string[];
   facecam_region: FacecamRegion | null;
   output_dir: string;
   padding_start_ms: number;
@@ -144,13 +163,16 @@ export interface ExportBatchProgressEvent {
   finished: boolean;
 }
 
-export function formatEta(seconds: number | null): string {
-  if (seconds === null || !Number.isFinite(seconds) || seconds <= 0) return "";
-  const s = Math.ceil(seconds);
-  if (s < 60) return `~${s}s restantes`;
-  const m = Math.floor(s / 60);
-  const rem = s % 60;
-  return `~${m}m ${rem}s restantes`;
+export interface SubtitleSegmentPatch {
+  id: number;
+  text: string;
+}
+
+export interface SubtitleEnhancementResponse {
+  corrected_segments: SubtitleSegmentPatch[];
+  emphasis_words: string[];
+  recommended_preset: SubtitleStylePreset;
+  style_reason: string;
 }
 
 export function formatMs(ms: number): string {
@@ -160,4 +182,24 @@ export function formatMs(ms: number): string {
   const secs = totalSec % 60;
   const tenths = Math.floor((safe % 1000) / 100);
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}.${tenths}`;
+}
+
+export function formatSecClock(sec: number): string {
+  const safe = Math.max(0, Math.floor(sec));
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+  }
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+export function formatEta(seconds: number | null): string {
+  if (seconds === null || !Number.isFinite(seconds) || seconds <= 0) return "";
+  const s = Math.ceil(seconds);
+  if (s < 60) return `~${s}s restantes`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `~${m}m ${rem}s restantes`;
 }

@@ -3,9 +3,10 @@ use crate::hash::cache_dir_for_hash;
 use crate::ingest::{extract_wav_16k_mono, probe_vod};
 use crate::jobs::{JobManager, JobState, JobStatusEvent};
 use crate::models::{ExportConfig, ResolvedClip, SignalsReport, TranscriptSegment, VodMetadata};
-use crate::preview::{remux_preview_segment, PreviewServer};
+use crate::preview::{extract_vod_frame, remux_preview_segment, PreviewServer};
 use crate::ranker::{
-    load_clips_cache, rank_clips_with_cache_streaming, LlamaServerConfig, MapReduceConfig,
+    enhance_subtitles_with_ai, load_clips_cache, rank_clips_with_cache_streaming,
+    LlamaServerConfig, MapReduceConfig, SubtitleEnhancementResponse,
 };
 use crate::signals::{build_signals_report, SignalsConfig};
 use crate::subtitles::{write_ass_file, SubtitleConfig};
@@ -484,12 +485,14 @@ pub async fn export_clips(
 
         let ass_path = if req.config.burn_subtitles {
             let p = subs_dir.join(format!("{}.ass", clip.candidate.id));
+            let sub_cfg = SubtitleConfig::from_preset(req.config.subtitle_preset)
+                .with_emphasis_words(req.config.emphasis_words.clone());
             write_ass_file(
                 &p,
                 &req.segments,
                 clip.start_ms,
                 clip.end_ms,
-                &SubtitleConfig::default(),
+                &sub_cfg,
                 None,
             )
             .map_err(|e| e.to_string())?;
@@ -616,6 +619,127 @@ pub async fn get_cache(state: State<'_, AppState>) -> Result<Vec<CachedVodSummar
     }
 
     Ok(results)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InspectVodResult {
+    pub metadata: VodMetadata,
+    pub frame_url: String,
+    pub frame_time_sec: f64,
+}
+
+/// Quickly probes a VOD and extracts an initial JPEG frame BEFORE full AI analysis
+/// so the user can visually position their facecam crop and 9:16 layout immediately.
+#[tauri::command]
+pub async fn inspect_vod(
+    state: State<'_, AppState>,
+    vod_path: PathBuf,
+    time_sec: Option<f64>,
+    ffprobe_bin: Option<PathBuf>,
+    ffmpeg_bin: Option<PathBuf>,
+) -> Result<InspectVodResult, String> {
+    let probe_bin = ffprobe_bin.unwrap_or_else(|| PathBuf::from("ffprobe"));
+    let ff_bin = ffmpeg_bin.unwrap_or_else(|| PathBuf::from("ffmpeg"));
+    let vod_clone = vod_path.clone();
+
+    let metadata = tokio::task::spawn_blocking(move || probe_vod(&probe_bin, &vod_clone))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+
+    let target_sec = time_sec.unwrap_or_else(|| {
+        if metadata.duration_sec > 30.0 {
+            (metadata.duration_sec * 0.10).min(120.0)
+        } else {
+            metadata.duration_sec * 0.25
+        }
+    });
+
+    let cache_dir = cache_dir_for_hash(&state.data_root, &metadata.hash);
+    let jpg_path = extract_vod_frame(&ff_bin, &vod_path, target_sec, &cache_dir)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let sec_key = (target_sec.max(0.0) * 10.0).round() as u64;
+    let key = format!("{}_frame_{sec_key}.jpg", metadata.hash);
+    let frame_url = state.preview_server.register_file(key, jpg_path).await;
+
+    Ok(InspectVodResult {
+        metadata,
+        frame_url,
+        frame_time_sec: target_sec,
+    })
+}
+
+/// Extracts a JPEG frame at any scrubbed second so the user can locate a frame with clear facecam.
+#[tauri::command]
+pub async fn extract_preview_frame(
+    state: State<'_, AppState>,
+    vod_path: PathBuf,
+    vod_hash: String,
+    time_sec: f64,
+    ffmpeg_bin: Option<PathBuf>,
+) -> Result<String, String> {
+    let ff_bin = ffmpeg_bin.unwrap_or_else(|| PathBuf::from("ffmpeg"));
+    let cache_dir = cache_dir_for_hash(&state.data_root, &vod_hash);
+    let jpg_path = extract_vod_frame(&ff_bin, &vod_path, time_sec, &cache_dir)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let sec_key = (time_sec.max(0.0) * 10.0).round() as u64;
+    let key = format!("{vod_hash}_frame_{sec_key}.jpg");
+    let frame_url = state.preview_server.register_file(key, jpg_path).await;
+    Ok(frame_url)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnhanceSubtitlesRequest {
+    pub segments: Vec<TranscriptSegment>,
+    pub clip_start_ms: u64,
+    pub clip_end_ms: u64,
+    pub tools: ToolPaths,
+}
+
+/// Uses local Qwen3-14B (Vulkan0) to polish clip captions, pick viral emphasis words,
+/// and recommend the best visual subtitle style preset.
+#[tauri::command]
+pub async fn enhance_clip_subtitles(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    req: EnhanceSubtitlesRequest,
+) -> Result<SubtitleEnhancementResponse, String> {
+    let _gpu_permit = state.jobs.acquire_gpu_slot().await;
+    let clip_segs: Vec<TranscriptSegment> = req
+        .segments
+        .into_iter()
+        .filter(|s| s.end_ms > req.clip_start_ms && s.start_ms < req.clip_end_ms)
+        .collect();
+
+    emit_log(
+        &app,
+        "subtitles-ai",
+        format!(
+            "Puliendo {} segmentos y detectando palabras clave vistosas con Qwen3-14B (Vulkan0)...",
+            clip_segs.len()
+        ),
+    );
+
+    let llama_cfg = LlamaServerConfig::new(req.tools.llama_server_bin, req.tools.llama_model);
+    let enhanced = enhance_subtitles_with_ai(&llama_cfg, &clip_segs)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    emit_log(
+        &app,
+        "subtitles-ai",
+        format!(
+            "IA Subtítulos lista: {} palabras destacadas · estilo sugerido {:?}.",
+            enhanced.emphasis_words.len(),
+            enhanced.recommended_preset
+        ),
+    );
+
+    Ok(enhanced)
 }
 
 #[tauri::command]

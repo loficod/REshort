@@ -1,4 +1,5 @@
-use crate::models::{TranscriptSegment, WordTimestamp};
+use crate::models::{SubtitleStylePreset, TranscriptSegment, WordTimestamp};
+use std::collections::HashSet;
 use std::path::Path;
 use thiserror::Error;
 
@@ -15,25 +16,139 @@ pub struct SubtitleConfig {
     pub max_gap_ms: u64,
     /// Uppercase captions for high-impact shorts readability.
     pub uppercase: bool,
-    /// ASS color override for the currently spoken word (BGR hex, e.g. `&H0000FFFF&` = yellow).
+    /// Visual preset controlling typography, glow/shadow, pop animation, and colors.
+    pub preset: SubtitleStylePreset,
+    /// ASS color override for the currently spoken word (BGR hex, e.g. `&H0000FFFF&`).
     pub active_word_color: String,
-    /// Base ASS color for non-active words (BGR hex, e.g. `&H00FFFFFF&` = white).
+    /// ASS color override for AI-detected high-impact emphasis words (e.g. coral/gold).
+    pub emphasis_word_color: String,
+    /// Base ASS color for non-active words (BGR hex, e.g. `&H00FFFFFF&`).
     pub base_word_color: String,
+    /// Enable snappy pop scale animation on active words (`\fscx` + `\t`).
+    pub pop_animation: bool,
     /// Style name declared in the ASS `[V4+ Styles]` section.
     pub style_name: String,
+    /// Optional list of emphasis words picked by the local LLM.
+    pub emphasis_words: Vec<String>,
 }
 
 impl Default for SubtitleConfig {
     fn default() -> Self {
-        Self {
-            max_words_per_group: 4,
-            max_chars_per_group: 24,
-            max_gap_ms: 500,
-            uppercase: true,
-            active_word_color: "&H0000FFFF&".to_string(),
-            base_word_color: "&H00FFFFFF&".to_string(),
-            style_name: "Viral".to_string(),
+        Self::from_preset(SubtitleStylePreset::HormoziPop)
+    }
+}
+
+impl SubtitleConfig {
+    /// Builds a rich, ready-to-render subtitle style config from a visual preset.
+    pub fn from_preset(preset: SubtitleStylePreset) -> Self {
+        match preset {
+            SubtitleStylePreset::HormoziPop => Self {
+                max_words_per_group: 3,
+                max_chars_per_group: 20,
+                max_gap_ms: 480,
+                uppercase: true,
+                preset,
+                active_word_color: "&H0018D4FF&".to_string(), // vibrant amber-yellow (BGR)
+                emphasis_word_color: "&H00485BFF&".to_string(), // fiery coral-red
+                base_word_color: "&H00FFFFFF&".to_string(),
+                pop_animation: true,
+                style_name: "HormoziPop".to_string(),
+                emphasis_words: Vec::new(),
+            },
+            SubtitleStylePreset::AppleGlass => Self {
+                max_words_per_group: 4,
+                max_chars_per_group: 26,
+                max_gap_ms: 520,
+                uppercase: false,
+                preset,
+                active_word_color: "&H00FFE664&".to_string(), // luminous ice-cyan
+                emphasis_word_color: "&H0078C8FF&".to_string(), // warm champagne gold
+                base_word_color: "&H00F8F8FA&".to_string(),
+                pop_animation: true,
+                style_name: "AppleGlass".to_string(),
+                emphasis_words: Vec::new(),
+            },
+            SubtitleStylePreset::NeonGamer => Self {
+                max_words_per_group: 3,
+                max_chars_per_group: 20,
+                max_gap_ms: 450,
+                uppercase: true,
+                preset,
+                active_word_color: "&H00B84DFF&".to_string(), // electric neon magenta-pink
+                emphasis_word_color: "&H00FFD438&".to_string(), // cyber cyan
+                base_word_color: "&H00FFFFFF&".to_string(),
+                pop_animation: true,
+                style_name: "NeonGamer".to_string(),
+                emphasis_words: Vec::new(),
+            },
+            SubtitleStylePreset::FireHype => Self {
+                max_words_per_group: 3,
+                max_chars_per_group: 18,
+                max_gap_ms: 450,
+                uppercase: true,
+                preset,
+                active_word_color: "&H00387BFF&".to_string(), // blazing orange
+                emphasis_word_color: "&H0026EEFF&".to_string(), // bright gold flash
+                base_word_color: "&H00FFFFFF&".to_string(),
+                pop_animation: true,
+                style_name: "FireHype".to_string(),
+                emphasis_words: Vec::new(),
+            },
+            SubtitleStylePreset::MinimalPro => Self {
+                max_words_per_group: 5,
+                max_chars_per_group: 30,
+                max_gap_ms: 560,
+                uppercase: false,
+                preset,
+                active_word_color: "&H00FFFFFF&".to_string(),
+                emphasis_word_color: "&H0052C4FF&".to_string(),
+                base_word_color: "&H00B8B8C0&".to_string(),
+                pop_animation: false,
+                style_name: "MinimalPro".to_string(),
+                emphasis_words: Vec::new(),
+            },
         }
+    }
+
+    pub fn with_emphasis_words(mut self, words: Vec<String>) -> Self {
+        self.emphasis_words = words;
+        self
+    }
+
+    /// Generates the ASS `[Script Info]` + `[V4+ Styles]` header tailored to the active preset.
+    pub fn build_ass_header(&self) -> String {
+        let style_line = match self.preset {
+            SubtitleStylePreset::HormoziPop => {
+                "Style: HormoziPop,Montserrat ExtraBold,88,&H00FFFFFF,&H0018D4FF,&H00000000,&H90000000,-1,0,0,0,100,100,0,0,1,8,4,2,60,60,360,1"
+            }
+            SubtitleStylePreset::AppleGlass => {
+                "Style: AppleGlass,Segoe UI Semibold,74,&H00F8F8FA,&H00FFE664,&H3010141C,&H70000000,-1,0,0,0,100,100,0.5,0,1,4,3,2,70,70,370,1"
+            }
+            SubtitleStylePreset::NeonGamer => {
+                "Style: NeonGamer,Impact,88,&H00FFFFFF,&H00B84DFF,&H001A0826,&H96280044,-1,0,0,0,100,100,1,0,1,7,4,2,60,60,360,1"
+            }
+            SubtitleStylePreset::FireHype => {
+                "Style: FireHype,Montserrat ExtraBold,90,&H00FFFFFF,&H00387BFF,&H00080814,&H96001038,-1,0,0,0,100,100,0,0,1,8,5,2,56,56,355,1"
+            }
+            SubtitleStylePreset::MinimalPro => {
+                "Style: MinimalPro,Segoe UI Semibold,64,&H00FFFFFF,&H00FFFFFF,&HAA0A0C12,&HAA0A0C12,-1,0,0,0,100,100,0,0,3,16,0,2,80,80,360,1"
+            }
+        };
+
+        format!(
+            "[Script Info]\n\
+             ; ClipForge-RS (REshort) — Styled 9:16 Dynamic Subtitles\n\
+             ScriptType: v4.00+\n\
+             PlayResX: 1080\n\
+             PlayResY: 1920\n\
+             WrapStyle: 2\n\
+             ScaledBorderAndShadow: yes\n\n\
+             [V4+ Styles]\n\
+             Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+             {style_line}\n\n\
+             [Events]\n\
+             Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        )
     }
 }
 
@@ -121,7 +236,6 @@ pub fn collect_clip_words(
                 }
             }
         } else {
-            // Fallback: evenly distribute segment words across the clipped segment window.
             let raw_words: Vec<&str> = seg.text.split_whitespace().collect();
             if raw_words.is_empty() {
                 continue;
@@ -189,7 +303,15 @@ pub fn group_words<'a>(words: &'a [WordTimestamp], cfg: &SubtitleConfig) -> Vec<
     groups
 }
 
-/// Generates a complete `.ass` document with active-word highlighting for a clip range.
+fn normalize_word_key(word: &str) -> String {
+    word.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Generates a complete `.ass` document with active-word highlighting, pop animations,
+/// and AI-chosen emphasis styling for a clip range.
 pub fn generate_ass_for_clip(
     segments: &[TranscriptSegment],
     clip_start_ms: u64,
@@ -197,11 +319,25 @@ pub fn generate_ass_for_clip(
     cfg: &SubtitleConfig,
     custom_preset_header: Option<&str>,
 ) -> String {
-    let header = custom_preset_header.unwrap_or(DEFAULT_ASS_PRESET);
+    let generated_header;
+    let header = match custom_preset_header {
+        Some(h) => h,
+        None => {
+            generated_header = cfg.build_ass_header();
+            &generated_header
+        }
+    };
     let mut out = String::from(header);
     if !out.ends_with('\n') {
         out.push('\n');
     }
+
+    let emphasis_set: HashSet<String> = cfg
+        .emphasis_words
+        .iter()
+        .map(|w| normalize_word_key(w))
+        .filter(|w| !w.is_empty())
+        .collect();
 
     let words = collect_clip_words(segments, clip_start_ms, clip_end_ms);
     let groups = group_words(&words, cfg);
@@ -219,6 +355,11 @@ pub fn generate_ass_for_clip(
             }
 
             let mut rendered = String::new();
+            // Subtle spring pop on the first frame of each new group
+            if cfg.pop_animation && active_idx == 0 {
+                rendered.push_str(r"{\fscx92\fscy92\t(0,90,\fscx100\fscy100)}");
+            }
+
             for (idx, w) in group.iter().enumerate() {
                 if idx > 0 {
                     rendered.push(' ');
@@ -229,10 +370,30 @@ pub fn generate_ass_for_clip(
                     escape_ass_text(&w.word)
                 };
 
+                let is_emphasis = emphasis_set.contains(&normalize_word_key(&w.word));
+
                 if idx == active_idx {
+                    let color = if is_emphasis {
+                        &cfg.emphasis_word_color
+                    } else {
+                        &cfg.active_word_color
+                    };
+                    if cfg.pop_animation {
+                        let scale = if is_emphasis { 118 } else { 110 };
+                        rendered.push_str(&format!(
+                            "{{\\c{color}\\fscx{scale}\\fscy{scale}}}{display}{{\\c{}\\fscx100\\fscy100}}",
+                            cfg.base_word_color
+                        ));
+                    } else {
+                        rendered.push_str(&format!(
+                            "{{\\c{color}}}{display}{{\\c{}}}",
+                            cfg.base_word_color
+                        ));
+                    }
+                } else if is_emphasis {
                     rendered.push_str(&format!(
                         "{{\\c{}}}{display}{{\\c{}}}",
-                        cfg.active_word_color, cfg.base_word_color
+                        cfg.emphasis_word_color, cfg.base_word_color
                     ));
                 } else {
                     rendered.push_str(&display);
@@ -305,7 +466,7 @@ mod tests {
     }
 
     #[test]
-    fn generates_dynamic_word_highlighted_ass_with_shifted_clip_times() {
+    fn generates_dynamic_word_highlighted_ass_with_ai_emphasis_and_presets() {
         let segments = vec![TranscriptSegment {
             id: 1,
             start_ms: 10_000,
@@ -330,11 +491,18 @@ mod tests {
             ],
         }];
 
-        let ass = generate_ass_for_clip(&segments, 10_000, 12_000, &SubtitleConfig::default(), None);
+        let cfg = SubtitleConfig::from_preset(SubtitleStylePreset::HormoziPop)
+            .with_emphasis_words(vec!["ser".to_string()]);
+        let ass = generate_ass_for_clip(&segments, 10_000, 12_000, &cfg, None);
         assert!(ass.contains("[V4+ Styles]"));
-        assert!(ass.contains("Dialogue: 0,0:00:00.00,0:00:00.40,Viral,,0,0,0,,{\\c&H0000FFFF&}NO{\\c&H00FFFFFF&} PUEDE SER"));
-        assert!(ass.contains("Dialogue: 0,0:00:00.40,0:00:01.00,Viral,,0,0,0,,NO {\\c&H0000FFFF&}PUEDE{\\c&H00FFFFFF&} SER"));
-        assert!(ass.contains("Dialogue: 0,0:00:01.00,0:00:01.80,Viral,,0,0,0,,NO PUEDE {\\c&H0000FFFF&}SER{\\c&H00FFFFFF&}"));
+        assert!(ass.contains("Style: HormoziPop"));
+        assert!(ass.contains(r"\fscx110\fscy110}NO"));
+        assert!(ass.contains(r"\fscx118\fscy118}SER"));
+
+        let glass = SubtitleConfig::from_preset(SubtitleStylePreset::AppleGlass);
+        let glass_ass = generate_ass_for_clip(&segments, 10_000, 12_000, &glass, None);
+        assert!(glass_ass.contains("Style: AppleGlass"));
+        assert!(glass_ass.contains("puede")); // preserves natural case
     }
 
     #[test]

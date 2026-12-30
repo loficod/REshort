@@ -169,9 +169,25 @@ impl VideoEncoder {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ExportTemplate {
+    /// 9:16: Facecam top + gameplay zoomed/cropped to fill bottom.
     SplitFacecam,
+    /// 9:16: Facecam top + full 16:9 gameplay centered in bottom with blurred top/bottom fill.
+    SplitFacecamBlurred,
+    /// 9:16: Full 16:9 clip centered vertically with blurred top/bottom fill.
     BlurredBackground,
+    /// Standard 16:9 landscape export.
     Full16x9,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtitleStylePreset {
+    #[default]
+    HormoziPop,
+    AppleGlass,
+    NeonGamer,
+    FireHype,
+    MinimalPro,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -180,6 +196,11 @@ pub struct ExportConfig {
     pub template: ExportTemplate,
     pub aspect_ratio: AspectRatio,
     pub burn_subtitles: bool,
+    #[serde(default)]
+    pub subtitle_preset: SubtitleStylePreset,
+    /// Optional AI-selected emphasis words to highlight with extra pop color/scale.
+    #[serde(default)]
+    pub emphasis_words: Vec<String>,
     pub facecam_region: Option<FacecamRegion>,
     pub output_dir: PathBuf,
     pub padding_start_ms: u64,

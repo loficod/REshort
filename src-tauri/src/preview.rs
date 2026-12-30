@@ -93,6 +93,72 @@ pub async fn remux_preview_segment(
     Ok(output_mp4)
 }
 
+/// Builds fast `-frames:v 1` arguments to grab a preview JPEG frame at `time_sec`
+/// so the user can visually position their facecam BEFORE running full AI analysis.
+pub fn build_frame_extract_args(
+    vod_path: &Path,
+    time_sec: f64,
+    output_jpg: &Path,
+) -> Vec<String> {
+    let safe_sec = if time_sec.is_finite() && time_sec >= 0.0 {
+        time_sec
+    } else {
+        0.0
+    };
+    vec![
+        "-y".to_string(),
+        "-hide_banner".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-ss".to_string(),
+        format!("{safe_sec:.3}"),
+        "-i".to_string(),
+        vod_path.to_string_lossy().into_owned(),
+        "-frames:v".to_string(),
+        "1".to_string(),
+        "-vf".to_string(),
+        "scale=1280:-2".to_string(),
+        "-q:v".to_string(),
+        "3".to_string(),
+        output_jpg.to_string_lossy().into_owned(),
+    ]
+}
+
+/// Extracts a single JPEG frame from a VOD at `time_sec` into `<cache_dir>/previews/`.
+pub async fn extract_vod_frame(
+    ffmpeg_bin: &Path,
+    vod_path: &Path,
+    time_sec: f64,
+    cache_dir: &Path,
+) -> Result<PathBuf, PreviewError> {
+    let preview_dir = cache_dir.join("previews");
+    tokio::fs::create_dir_all(&preview_dir).await?;
+    let sec_key = (time_sec.max(0.0) * 10.0).round() as u64;
+    let output_jpg = preview_dir.join(format!("frame_{sec_key}.jpg"));
+
+    if output_jpg.exists() {
+        return Ok(output_jpg);
+    }
+
+    let args = build_frame_extract_args(vod_path, time_sec, &output_jpg);
+    let mut cmd = Command::new(ffmpeg_bin);
+    configure_tokio_command(&mut cmd);
+    let output = cmd
+        .args(&args)
+        .output()
+        .await
+        .map_err(PreviewError::Spawn)?;
+
+    if !output.status.success() {
+        return Err(PreviewError::NonZeroExit {
+            code: output.status.code(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        });
+    }
+
+    Ok(output_jpg)
+}
+
 /// Parses an HTTP `Range: bytes=start-end` header against a file of `total_len` bytes.
 pub fn parse_byte_range(header_val: &str, total_len: u64) -> Option<(u64, u64)> {
     if total_len == 0 {
@@ -252,10 +318,21 @@ async fn handle_http_connection(
         )
     };
 
+    let content_type = match file_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("png") => "image/png",
+        _ => "video/mp4",
+    };
+
     let content_len = if total_len == 0 { 0 } else { end - start + 1 };
     let headers = format!(
         "{status_line}\r\n\
-         Content-Type: video/mp4\r\n\
+         Content-Type: {content_type}\r\n\
          Accept-Ranges: bytes\r\n\
          Access-Control-Allow-Origin: *\r\n\
          {content_range_hdr}\

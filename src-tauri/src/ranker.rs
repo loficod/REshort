@@ -1,5 +1,6 @@
 use crate::models::{
-    AudioPeak, ClipCandidate, ClipSelectionResponse, ResolvedClip, SilenceRange, TranscriptSegment,
+    AudioPeak, ClipCandidate, ClipSelectionResponse, ResolvedClip, SilenceRange,
+    SubtitleStylePreset, TranscriptSegment,
 };
 use crate::proc_util::{configure_std_command, configure_tokio_command};
 use crate::transcribe::format_segments_for_llm;
@@ -336,6 +337,60 @@ impl LlamaServerHandle {
         }
 
         parse_chat_completion_clips(&body)
+    }
+
+    pub async fn request_json_schema<T: for<'de> Deserialize<'de>>(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+        schema_name: &str,
+        schema: Value,
+        disable_thinking: bool,
+        temperature: f32,
+    ) -> Result<T, RankerError> {
+        let mut payload = json!({
+            "model": "local",
+            "temperature": temperature,
+            "messages": [
+                { "role": "system", "content": system_prompt },
+                { "role": "user", "content": user_prompt }
+            ],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": schema_name,
+                    "strict": true,
+                    "schema": schema
+                }
+            }
+        });
+        if disable_thinking {
+            payload["chat_template_kwargs"] = json!({ "enable_thinking": false });
+        }
+
+        let url = format!("{}/v1/chat/completions", self.base_url);
+        let resp = self.client.post(&url).json(&payload).send().await?;
+        let status = resp.status();
+        let body = resp.text().await?;
+
+        if !status.is_success() {
+            return Err(RankerError::ServerStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+
+        let completion: ChatCompletionResponse = serde_json::from_str(&body)?;
+        let content = completion
+            .choices
+            .into_iter()
+            .next()
+            .and_then(|c| c.message.content)
+            .ok_or(RankerError::EmptyCompletion)?;
+
+        let trimmed = strip_markdown_code_fence(content.trim());
+        let parsed: T = serde_json::from_str(trimmed)?;
+        Ok(parsed)
     }
 
     pub async fn stop(mut self) -> Result<(), RankerError> {
@@ -865,6 +920,100 @@ pub async fn rank_clips_with_cache(
         |_| {},
     )
     .await
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SubtitleSegmentPatch {
+    pub id: u32,
+    pub text: String,
+}
+
+/// Structured AI subtitle polish output returned by local `llama-server`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SubtitleEnhancementResponse {
+    pub corrected_segments: Vec<SubtitleSegmentPatch>,
+    pub emphasis_words: Vec<String>,
+    pub recommended_preset: SubtitleStylePreset,
+    pub style_reason: String,
+}
+
+/// Strict JSON Schema for AI subtitle correction, emphasis detection, and preset recommendation.
+pub fn subtitle_enhancement_json_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["corrected_segments", "emphasis_words", "recommended_preset", "style_reason"],
+        "properties": {
+            "corrected_segments": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["id", "text"],
+                    "properties": {
+                        "id": { "type": "integer", "minimum": 1 },
+                        "text": { "type": "string", "minLength": 1 }
+                    }
+                }
+            },
+            "emphasis_words": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+            },
+            "recommended_preset": {
+                "type": "string",
+                "enum": ["hormozi_pop", "apple_glass", "neon_gamer", "fire_hype", "minimal_pro"]
+            },
+            "style_reason": { "type": "string", "minLength": 1 }
+        }
+    })
+}
+
+/// Uses local `llama-server` (Vulkan0) to polish Spanish/gamer transcription typos,
+/// add punchy punctuation, pick high-impact emphasis words for color/scale pop,
+/// and recommend the best visual subtitle preset for the clip.
+pub async fn enhance_subtitles_with_ai(
+    server_config: &LlamaServerConfig,
+    clip_segments: &[TranscriptSegment],
+) -> Result<SubtitleEnhancementResponse, RankerError> {
+    if clip_segments.is_empty() {
+        return Ok(SubtitleEnhancementResponse {
+            corrected_segments: Vec::new(),
+            emphasis_words: Vec::new(),
+            recommended_preset: SubtitleStylePreset::HormoziPop,
+            style_reason: "Sin texto en el rango seleccionado.".to_string(),
+        });
+    }
+
+    let (_support, sanitized) = smoke_test_llama_flags(server_config)?;
+    let handle = LlamaServerHandle::start(&sanitized, 60, 120).await?;
+
+    let sys = "Eres un director creativo de subtítulos virales para Shorts/Reels/TikTok.\n\
+               1. Corrige errores obvios de transcripción o jerga gamer sin cambiar el sentido ni inventar frases nuevas.\n\
+               2. Añade signos de exclamación/interrogación en español (¡!, ¿?) donde aporten fuerza visual.\n\
+               3. Selecciona entre 4 y 12 palabras clave emocionales o de remate en `emphasis_words` para resaltarlas con color y animación pop.\n\
+               4. Recomienda el mejor preset visual (`hormozi_pop`, `apple_glass`, `neon_gamer`, `fire_hype`, `minimal_pro`) según el tono del clip.\n\
+               5. Responde únicamente con JSON válido acorde al esquema estricto.";
+
+    let mut lines = String::new();
+    for seg in clip_segments {
+        lines.push_str(&format!("#{} {}\n", seg.id, seg.text));
+    }
+    let user = format!("Segmentos del clip a pulir:\n{lines}");
+
+    let res = handle
+        .request_json_schema::<SubtitleEnhancementResponse>(
+            sys,
+            &user,
+            "subtitle_enhancement",
+            subtitle_enhancement_json_schema(),
+            sanitized.disable_thinking,
+            0.2,
+        )
+        .await;
+
+    let _ = handle.stop().await;
+    res
 }
 
 pub fn load_clips_cache(cache_path: &Path) -> Result<Vec<ResolvedClip>, RankerError> {
