@@ -2,6 +2,7 @@ pub mod hash;
 pub mod ingest;
 pub mod models;
 pub mod signals;
+pub mod transcribe;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
