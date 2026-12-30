@@ -130,6 +130,15 @@ pub struct ClipSelectionResponse {
     pub clips: Vec<ClipCandidate>,
 }
 
+/// A `ClipCandidate` whose `start_seg_id` / `end_seg_id` have been deterministically
+/// resolved by Rust into exact clamped millisecond boundaries.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResolvedClip {
+    pub candidate: ClipCandidate,
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
 /// Normalized rectangle (0.0..=1.0) or pixel coordinates for OBS facecam crop.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct FacecamRegion {

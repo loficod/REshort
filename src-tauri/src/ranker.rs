@@ -1,0 +1,955 @@
+use crate::models::{
+    AudioPeak, ClipCandidate, ClipSelectionResponse, ResolvedClip, SilenceRange, TranscriptSegment,
+};
+use crate::transcribe::format_segments_for_llm;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Command as StdCommand;
+use std::time::Duration;
+use thiserror::Error;
+use tokio::process::{Child, Command as TokioCommand};
+
+pub const CLIPS_CACHE_FILE: &str = "clips.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LlamaServerConfig {
+    /// Path to `llama-server` (Vulkan build).
+    pub server_bin: PathBuf,
+    /// Path to GGUF model (e.g. `Qwen3-14B-Q4_K_M.gguf` or `Qwen2.5-14B-Instruct-Q4_K_M.gguf`).
+    pub model_path: PathBuf,
+    pub host: String,
+    pub port: u16,
+    pub ctx_size: u32,
+    pub gpu_layers: i32,
+    /// Optional Flash Attention flag (`-fa on` / `-fa`), verified via smoke test before use.
+    pub flash_attn: Option<String>,
+    /// Optional KV cache K quantization (`-ctk q8_0`), verified via smoke test before use.
+    pub cache_type_k: Option<String>,
+    /// Optional KV cache V quantization (`-ctv q8_0`), verified via smoke test before use.
+    pub cache_type_v: Option<String>,
+    /// Disable long reasoning/thinking blocks during Map/Reduce JSON generation.
+    pub disable_thinking: bool,
+    /// Optional GBNF grammar file path if preferred alongside JSON Schema.
+    pub extra_args: Vec<String>,
+}
+
+impl LlamaServerConfig {
+    pub fn new(server_bin: PathBuf, model_path: PathBuf) -> Self {
+        Self {
+            server_bin,
+            model_path,
+            host: "127.0.0.1".to_string(),
+            port: 8088,
+            ctx_size: 16384,
+            gpu_layers: 99,
+            flash_attn: Some("on".to_string()),
+            cache_type_k: Some("q8_0".to_string()),
+            cache_type_v: Some("q8_0".to_string()),
+            disable_thinking: true,
+            extra_args: Vec::new(),
+        }
+    }
+
+    pub fn base_url(&self) -> String {
+        format!("http://{}:{}", self.host, self.port)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LlamaFlagSupport {
+    pub flash_attn: bool,
+    pub flash_attn_takes_value: bool,
+    pub cache_type_k: bool,
+    pub cache_type_v: bool,
+    pub ctx_size: bool,
+    pub gpu_layers: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct MapReduceConfig {
+    /// Target chunk window duration in ms (10–12 minutes recommended).
+    pub chunk_duration_ms: u64,
+    /// Overlap between consecutive chunks in ms (~60 seconds recommended).
+    pub overlap_ms: u64,
+    /// Maximum clip candidates requested per Map chunk.
+    pub max_clips_per_chunk: usize,
+    /// Maximum final clips selected in the Reduce phase.
+    pub max_final_clips: usize,
+    /// Safety margin prepended to each clip start when resolving segment IDs.
+    pub padding_start_ms: u64,
+    /// Safety margin appended to each clip end when resolving segment IDs.
+    pub padding_end_ms: u64,
+    /// Overlap threshold `[0.0..=1.0]` above which duplicate candidates are merged.
+    pub dedupe_overlap_ratio: f64,
+    pub temperature: f32,
+    pub startup_timeout_secs: u64,
+    pub request_timeout_secs: u64,
+}
+
+impl Default for MapReduceConfig {
+    fn default() -> Self {
+        Self {
+            chunk_duration_ms: 10 * 60 * 1000,
+            overlap_ms: 60 * 1000,
+            max_clips_per_chunk: 5,
+            max_final_clips: 12,
+            padding_start_ms: 300,
+            padding_end_ms: 300,
+            dedupe_overlap_ratio: 0.5,
+            temperature: 0.2,
+            startup_timeout_secs: 60,
+            request_timeout_secs: 180,
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum RankerError {
+    #[error("Failed to spawn `llama-server`: {0}")]
+    Spawn(#[source] std::io::Error),
+    #[error("`llama-server` smoke test failed (exit {code:?}): {stderr}")]
+    SmokeTestFailed { code: Option<i32>, stderr: String },
+    #[error("`llama-server` did not become healthy within {0} seconds")]
+    StartupTimeout(u64),
+    #[error("HTTP request to `llama-server` failed: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("`llama-server` returned non-success status {status}: {body}")]
+    ServerStatus { status: u16, body: String },
+    #[error("`llama-server` returned empty or malformed completion payload")]
+    EmptyCompletion,
+    #[error("Failed to parse strict JSON clip response: {0}")]
+    InvalidJson(#[from] serde_json::Error),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Parses `llama-server --help` output to detect which optimization flags are supported
+/// by the concrete `llama.cpp` Vulkan build installed on the user's machine.
+pub fn parse_llama_help_flags(help_text: &str) -> LlamaFlagSupport {
+    let has_fa = help_text.contains("--flash-attn") || help_text.contains("-fa");
+    // Newer llama.cpp builds accept `-fa [on|off|auto]`, older builds use boolean `-fa`.
+    let fa_takes_value = help_text.contains("--flash-attn [")
+        || help_text.contains("-fa [")
+        || help_text.contains("--flash-attn <")
+        || help_text.contains("-fa, --flash-attn [");
+
+    LlamaFlagSupport {
+        flash_attn: has_fa,
+        flash_attn_takes_value: fa_takes_value,
+        cache_type_k: help_text.contains("--cache-type-k") || help_text.contains("-ctk"),
+        cache_type_v: help_text.contains("--cache-type-v") || help_text.contains("-ctv"),
+        ctx_size: help_text.contains("--ctx-size") || help_text.contains("-c,"),
+        gpu_layers: help_text.contains("--n-gpu-layers") || help_text.contains("-ngl"),
+    }
+}
+
+/// Runs a non-invasive CLI smoke test (`llama-server --help`) without invoking a shell
+/// and returns both the detected flag support and a sanitized `LlamaServerConfig`.
+pub fn smoke_test_llama_flags(
+    config: &LlamaServerConfig,
+) -> Result<(LlamaFlagSupport, LlamaServerConfig), RankerError> {
+    let output = StdCommand::new(&config.server_bin)
+        .arg("--help")
+        .output()
+        .map_err(RankerError::Spawn)?;
+
+    // Some builds print help to stdout, others to stderr.
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    if !output.status.success() && combined.trim().is_empty() {
+        return Err(RankerError::SmokeTestFailed {
+            code: output.status.code(),
+            stderr: combined,
+        });
+    }
+
+    let support = parse_llama_help_flags(&combined);
+    let sanitized = apply_flag_support(config, &support);
+    Ok((support, sanitized))
+}
+
+/// Strips unsupported optional flags from `LlamaServerConfig` based on smoke-test results.
+pub fn apply_flag_support(
+    config: &LlamaServerConfig,
+    support: &LlamaFlagSupport,
+) -> LlamaServerConfig {
+    let mut out = config.clone();
+    if !support.flash_attn {
+        out.flash_attn = None;
+    } else if !support.flash_attn_takes_value && out.flash_attn.is_some() {
+        // Empty string signals a bare boolean `-fa` flag.
+        out.flash_attn = Some(String::new());
+    }
+    if !support.cache_type_k {
+        out.cache_type_k = None;
+    }
+    if !support.cache_type_v {
+        out.cache_type_v = None;
+    }
+    out
+}
+
+/// Builds `llama-server` CLI arguments without a shell.
+pub fn build_llama_server_args(config: &LlamaServerConfig) -> Vec<String> {
+    let mut args = vec![
+        "-m".to_string(),
+        config.model_path.to_string_lossy().into_owned(),
+        "--host".to_string(),
+        config.host.clone(),
+        "--port".to_string(),
+        config.port.to_string(),
+        "-c".to_string(),
+        config.ctx_size.to_string(),
+        "-ngl".to_string(),
+        config.gpu_layers.to_string(),
+    ];
+
+    if let Some(fa) = &config.flash_attn {
+        args.push("-fa".to_string());
+        if !fa.is_empty() {
+            args.push(fa.clone());
+        }
+    }
+
+    if let Some(ctk) = &config.cache_type_k {
+        args.push("-ctk".to_string());
+        args.push(ctk.clone());
+    }
+
+    if let Some(ctv) = &config.cache_type_v {
+        args.push("-ctv".to_string());
+        args.push(ctv.clone());
+    }
+
+    args.extend(config.extra_args.iter().cloned());
+    args
+}
+
+/// Managed lifecycle handle for the local `llama-server` (Vulkan) sidecar process.
+///
+/// Dropping this handle kills the child process so VRAM and driver queues are freed
+/// before subsequent stages (e.g. FFmpeg AMF export).
+pub struct LlamaServerHandle {
+    child: Child,
+    base_url: String,
+    client: reqwest::Client,
+}
+
+impl LlamaServerHandle {
+    pub async fn start(
+        config: &LlamaServerConfig,
+        startup_timeout_secs: u64,
+        request_timeout_secs: u64,
+    ) -> Result<Self, RankerError> {
+        let args = build_llama_server_args(config);
+        let child = TokioCommand::new(&config.server_bin)
+            .args(&args)
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(RankerError::Spawn)?;
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(request_timeout_secs))
+            .build()?;
+
+        let handle = Self {
+            child,
+            base_url: config.base_url(),
+            client,
+        };
+
+        handle.wait_until_healthy(startup_timeout_secs).await?;
+        Ok(handle)
+    }
+
+    async fn wait_until_healthy(&self, timeout_secs: u64) -> Result<(), RankerError> {
+        let url = format!("{}/health", self.base_url);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(resp) = self.client.get(&url).send().await {
+                if resp.status().is_success() {
+                    return Ok(());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+
+        Err(RankerError::StartupTimeout(timeout_secs))
+    }
+
+    pub async fn request_clip_selection(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+        disable_thinking: bool,
+        temperature: f32,
+    ) -> Result<ClipSelectionResponse, RankerError> {
+        let payload = build_chat_completion_request(
+            system_prompt,
+            user_prompt,
+            disable_thinking,
+            temperature,
+        );
+
+        let url = format!("{}/v1/chat/completions", self.base_url);
+        let resp = self.client.post(&url).json(&payload).send().await?;
+        let status = resp.status();
+        let body = resp.text().await?;
+
+        if !status.is_success() {
+            return Err(RankerError::ServerStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+
+        parse_chat_completion_clips(&body)
+    }
+
+    pub async fn stop(mut self) -> Result<(), RankerError> {
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+        Ok(())
+    }
+}
+
+impl Drop for LlamaServerHandle {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+    }
+}
+
+/// Strict JSON Schema matching `ClipSelectionResponse` for `llama-server` structured outputs.
+pub fn clip_selection_json_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["clips"],
+        "properties": {
+            "clips": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                        "id",
+                        "title",
+                        "hook",
+                        "reason",
+                        "viral_score",
+                        "start_seg_id",
+                        "end_seg_id",
+                        "aspect_ratio"
+                    ],
+                    "properties": {
+                        "id": { "type": "string", "minLength": 1 },
+                        "title": { "type": "string", "minLength": 1 },
+                        "hook": { "type": "string", "minLength": 1 },
+                        "reason": { "type": "string", "minLength": 1 },
+                        "viral_score": { "type": "integer", "minimum": 0, "maximum": 100 },
+                        "start_seg_id": { "type": "integer", "minimum": 1 },
+                        "end_seg_id": { "type": "integer", "minimum": 1 },
+                        "aspect_ratio": { "type": "string", "enum": ["9:16", "16:9"] }
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Builds an OpenAI-compatible `/v1/chat/completions` body enforcing the strict JSON Schema.
+pub fn build_chat_completion_request(
+    system_prompt: &str,
+    user_prompt: &str,
+    disable_thinking: bool,
+    temperature: f32,
+) -> Value {
+    let mut body = json!({
+        "model": "local",
+        "temperature": temperature,
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            { "role": "user", "content": user_prompt }
+        ],
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "clip_selection",
+                "strict": true,
+                "schema": clip_selection_json_schema()
+            }
+        }
+    });
+
+    if disable_thinking {
+        body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+    }
+
+    body
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatCompletionResponse {
+    choices: Vec<ChatChoice>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatChoice {
+    message: ChatMessage,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatMessage {
+    content: Option<String>,
+}
+
+/// Extracts and validates `ClipSelectionResponse` from `llama-server`'s completion JSON.
+pub fn parse_chat_completion_clips(raw_http_body: &str) -> Result<ClipSelectionResponse, RankerError> {
+    let completion: ChatCompletionResponse = serde_json::from_str(raw_http_body)?;
+    let content = completion
+        .choices
+        .into_iter()
+        .next()
+        .and_then(|c| c.message.content)
+        .ok_or(RankerError::EmptyCompletion)?;
+
+    let trimmed = strip_markdown_code_fence(content.trim());
+    let parsed: ClipSelectionResponse = serde_json::from_str(trimmed)?;
+    Ok(parsed)
+}
+
+fn strip_markdown_code_fence(text: &str) -> &str {
+    let s = text.trim();
+    if let Some(rest) = s.strip_prefix("```json") {
+        if let Some(inner) = rest.strip_suffix("```") {
+            return inner.trim();
+        }
+    }
+    if let Some(rest) = s.strip_prefix("```") {
+        if let Some(inner) = rest.strip_suffix("```") {
+            return inner.trim();
+        }
+    }
+    s
+}
+
+/// Splits transcript segments into 10–12 minute chunks with ~60 s overlap to prevent
+/// "Lost in the Middle" degradation on long VODs.
+pub fn build_transcript_chunks(
+    segments: &[TranscriptSegment],
+    chunk_duration_ms: u64,
+    overlap_ms: u64,
+) -> Vec<Vec<TranscriptSegment>> {
+    if segments.is_empty() {
+        return Vec::new();
+    }
+    if chunk_duration_ms == 0 {
+        return vec![segments.to_vec()];
+    }
+
+    let safe_overlap = overlap_ms.min(chunk_duration_ms / 2);
+    let step_ms = chunk_duration_ms.saturating_sub(safe_overlap).max(1);
+    let mut chunks = Vec::new();
+    let mut start_idx = 0usize;
+
+    while start_idx < segments.len() {
+        let window_start_ms = segments[start_idx].start_ms;
+        let window_end_ms = window_start_ms.saturating_add(chunk_duration_ms);
+
+        let mut end_idx = start_idx;
+        while end_idx < segments.len() && segments[end_idx].start_ms <= window_end_ms {
+            end_idx += 1;
+        }
+        if end_idx == start_idx {
+            end_idx += 1;
+        }
+
+        chunks.push(segments[start_idx..end_idx].to_vec());
+
+        if end_idx >= segments.len() {
+            break;
+        }
+
+        let next_threshold_ms = window_start_ms.saturating_add(step_ms);
+        let mut next_start = start_idx + 1;
+        while next_start < segments.len() && segments[next_start].start_ms < next_threshold_ms {
+            next_start += 1;
+        }
+        if next_start <= start_idx {
+            next_start = start_idx + 1;
+        }
+        start_idx = next_start;
+    }
+
+    chunks
+}
+
+/// Builds the Map-phase system prompt enforcing the viral rubric and `#ID` anchoring.
+pub fn build_map_system_prompt(max_clips: usize) -> String {
+    format!(
+        "Eres un editor profesional de clips virales (Shorts/Reels/TikTok) para streams de videojuegos.\n\
+         Reglas estrictas:\n\
+         1. Selecciona hasta {max_clips} clips de este bloque con arco narrativo completo (contexto -> tensión -> remate o reacción).\n\
+         2. Exige un gancho claro en los primeros 3 segundos.\n\
+         3. Descarta saludos al chat, pausas técnicas o conversaciones sin contexto.\n\
+         4. Penaliza silencios muertos largos (> 1.5 s) y prioriza segmentos con [RMS:ALTO] o reacciones auténticas.\n\
+         5. NUNCA inventes segundos ni timestamps. Usa EXCLUSIVAMENTE los números de segmento `#ID` presentes en el texto para `start_seg_id` y `end_seg_id` (con `start_seg_id <= end_seg_id`).\n\
+         6. Responde únicamente con JSON válido acorde al esquema estricto."
+    )
+}
+
+/// Builds the Reduce-phase system prompt for global ranking, deduplication, and hook polish.
+pub fn build_reduce_system_prompt(max_final_clips: usize) -> String {
+    format!(
+        "Eres el director de montaje final de clips virales.\n\
+         Recibirás candidatos de varios bloques con posible solapamiento.\n\
+         1. Selecciona los mejores {max_final_clips} clips globales ordenados de mayor a menor `viral_score`.\n\
+         2. Elimina duplicados o rangos solapados, conservando la mejor versión.\n\
+         3. Mejora `title` y `hook` para retención en los primeros 3 segundos sin cambiar ni inventar IDs fuera de los rangos válidos.\n\
+         4. Mantén `start_seg_id` y `end_seg_id` exactamente como IDs de segmento existentes.\n\
+         5. Responde únicamente con JSON válido acorde al esquema estricto."
+    )
+}
+
+/// Builds the user prompt for a single Map chunk, including silence hints inside the chunk.
+pub fn build_map_user_prompt(
+    chunk_index: usize,
+    total_chunks: usize,
+    chunk_segments: &[TranscriptSegment],
+    peaks: &[AudioPeak],
+    silences: &[SilenceRange],
+) -> String {
+    let transcript_block = format_segments_for_llm(chunk_segments, peaks);
+    let chunk_start = chunk_segments.first().map(|s| s.start_ms).unwrap_or(0);
+    let chunk_end = chunk_segments.last().map(|s| s.end_ms).unwrap_or(0);
+
+    let long_silences: Vec<String> = silences
+        .iter()
+        .filter(|s| s.duration_ms >= 1500 && s.end_ms >= chunk_start && s.start_ms <= chunk_end)
+        .take(25)
+        .map(|s| format!("{:.1}s-{:.1}s ({:.1}s)", s.start_ms as f64 / 1000.0, s.end_ms as f64 / 1000.0, s.duration_ms as f64 / 1000.0))
+        .collect();
+
+    let silence_note = if long_silences.is_empty() {
+        "Sin silencios muertos >1.5s detectados en este bloque.".to_string()
+    } else {
+        format!("Silencios largos (>1.5s) a evitar/recortar: {}", long_silences.join(", "))
+    };
+
+    format!(
+        "Bloque {}/{}.\n{}\n\nTranscripción numerada:\n{}",
+        chunk_index + 1,
+        total_chunks,
+        silence_note,
+        transcript_block
+    )
+}
+
+/// Deterministically resolves LLM `#ID` anchors into clamped millisecond boundaries.
+///
+/// Candidates referencing non-existent IDs or inverted ranges (`start_seg_id > end_seg_id`)
+/// are safely discarded instead of producing broken FFmpeg cuts.
+pub fn resolve_clip_candidates(
+    candidates: &[ClipCandidate],
+    segments: &[TranscriptSegment],
+    vod_duration_ms: u64,
+    padding_start_ms: u64,
+    padding_end_ms: u64,
+) -> Vec<ResolvedClip> {
+    let by_id: HashMap<u32, &TranscriptSegment> = segments.iter().map(|s| (s.id, s)).collect();
+    let mut resolved = Vec::new();
+
+    for cand in candidates {
+        if cand.start_seg_id > cand.end_seg_id {
+            continue;
+        }
+        let Some(start_seg) = by_id.get(&cand.start_seg_id) else {
+            continue;
+        };
+        let Some(end_seg) = by_id.get(&cand.end_seg_id) else {
+            continue;
+        };
+
+        let raw_start = start_seg.start_ms.saturating_sub(padding_start_ms);
+        let raw_end = end_seg.end_ms.saturating_add(padding_end_ms);
+
+        let clamped_start = if vod_duration_ms > 0 {
+            raw_start.min(vod_duration_ms)
+        } else {
+            raw_start
+        };
+        let clamped_end = if vod_duration_ms > 0 {
+            raw_end.min(vod_duration_ms)
+        } else {
+            raw_end
+        };
+
+        if clamped_end <= clamped_start {
+            continue;
+        }
+
+        resolved.push(ResolvedClip {
+            candidate: cand.clone(),
+            start_ms: clamped_start,
+            end_ms: clamped_end,
+        });
+    }
+
+    resolved
+}
+
+/// Deduplicates overlapping resolved clips (e.g. from chunk overlap zones), keeping the
+/// highest `viral_score` first, and sorts the final list descending by `viral_score`.
+pub fn deduplicate_overlapping_clips(
+    mut clips: Vec<ResolvedClip>,
+    overlap_ratio_threshold: f64,
+    max_final_clips: usize,
+) -> Vec<ResolvedClip> {
+    clips.sort_by(|a, b| {
+        b.candidate
+            .viral_score
+            .cmp(&a.candidate.viral_score)
+            .then_with(|| a.start_ms.cmp(&b.start_ms))
+    });
+
+    let mut kept: Vec<ResolvedClip> = Vec::new();
+    for clip in clips {
+        let overlaps_existing = kept.iter().any(|existing| {
+            temporal_overlap_ratio(existing.start_ms, existing.end_ms, clip.start_ms, clip.end_ms)
+                >= overlap_ratio_threshold
+        });
+        if !overlaps_existing {
+            kept.push(clip);
+            if kept.len() >= max_final_clips {
+                break;
+            }
+        }
+    }
+
+    // Re-number IDs cleanly (`clip_01`, `clip_02`, ...) for export friendliness.
+    for (idx, item) in kept.iter_mut().enumerate() {
+        item.candidate.id = format!("clip_{:02}", idx + 1);
+    }
+
+    kept
+}
+
+fn temporal_overlap_ratio(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> f64 {
+    let inter_start = a_start.max(b_start);
+    let inter_end = a_end.min(b_end);
+    if inter_end <= inter_start {
+        return 0.0;
+    }
+    let intersection = (inter_end - inter_start) as f64;
+    let min_len = (a_end.saturating_sub(a_start)).min(b_end.saturating_sub(b_start)) as f64;
+    if min_len <= 0.0 {
+        0.0
+    } else {
+        intersection / min_len
+    }
+}
+
+/// Runs the full sequential Map-Reduce viral selection pipeline using `llama-server` (Vulkan),
+/// smoke-testing flags first, releasing the server process before returning, and caching results
+/// in `<cache_dir>/clips.json`.
+pub async fn rank_clips_with_cache(
+    server_config: &LlamaServerConfig,
+    mr_config: &MapReduceConfig,
+    segments: &[TranscriptSegment],
+    peaks: &[AudioPeak],
+    silences: &[SilenceRange],
+    vod_duration_ms: u64,
+    cache_dir: &Path,
+    force_rerun: bool,
+) -> Result<Vec<ResolvedClip>, RankerError> {
+    let cache_path = cache_dir.join(CLIPS_CACHE_FILE);
+    if !force_rerun && cache_path.exists() {
+        return load_clips_cache(&cache_path);
+    }
+
+    if segments.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // 1. Smoke test CLI flags against the local `llama-server` build.
+    let (_support, sanitized_config) = smoke_test_llama_flags(server_config)?;
+
+    // 2. Start `llama-server` sequentially.
+    let handle = LlamaServerHandle::start(
+        &sanitized_config,
+        mr_config.startup_timeout_secs,
+        mr_config.request_timeout_secs,
+    )
+    .await?;
+
+    // 3. Map phase across overlapping 10–12 min chunks.
+    let chunks = build_transcript_chunks(segments, mr_config.chunk_duration_ms, mr_config.overlap_ms);
+    let map_sys = build_map_system_prompt(mr_config.max_clips_per_chunk);
+    let mut map_candidates: Vec<ClipCandidate> = Vec::new();
+
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let user_prompt = build_map_user_prompt(idx, chunks.len(), chunk, peaks, silences);
+        let resp = handle
+            .request_clip_selection(
+                &map_sys,
+                &user_prompt,
+                sanitized_config.disable_thinking,
+                mr_config.temperature,
+            )
+            .await?;
+        map_candidates.extend(resp.clips);
+    }
+
+    // 4. Reduce phase (LLM global ranking when multiple chunks produced candidates).
+    let final_candidates = if chunks.len() > 1 && map_candidates.len() > 1 {
+        let reduce_sys = build_reduce_system_prompt(mr_config.max_final_clips);
+        let reduce_user = format!(
+            "Candidatos recolectados en fase Map:\n{}",
+            serde_json::to_string_pretty(&ClipSelectionResponse {
+                clips: map_candidates.clone(),
+            })?
+        );
+        match handle
+            .request_clip_selection(
+                &reduce_sys,
+                &reduce_user,
+                sanitized_config.disable_thinking,
+                mr_config.temperature,
+            )
+            .await
+        {
+            Ok(reduced) if !reduced.clips.is_empty() => reduced.clips,
+            _ => map_candidates,
+        }
+    } else {
+        map_candidates
+    };
+
+    // 5. Explicitly terminate `llama-server` to free VRAM / GPU queues immediately.
+    handle.stop().await?;
+
+    // 6. Deterministic `#ID` resolution, clamping, and overlap deduplication in Rust.
+    let resolved = resolve_clip_candidates(
+        &final_candidates,
+        segments,
+        vod_duration_ms,
+        mr_config.padding_start_ms,
+        mr_config.padding_end_ms,
+    );
+    let deduped = deduplicate_overlapping_clips(
+        resolved,
+        mr_config.dedupe_overlap_ratio,
+        mr_config.max_final_clips,
+    );
+
+    save_clips_cache(&cache_path, &deduped)?;
+    Ok(deduped)
+}
+
+pub fn load_clips_cache(cache_path: &Path) -> Result<Vec<ResolvedClip>, RankerError> {
+    let raw = std::fs::read_to_string(cache_path)?;
+    let clips: Vec<ResolvedClip> = serde_json::from_str(&raw)?;
+    Ok(clips)
+}
+
+pub fn save_clips_cache(cache_path: &Path, clips: &[ResolvedClip]) -> Result<(), RankerError> {
+    if let Some(parent) = cache_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let json = serde_json::to_string_pretty(clips)?;
+    std::fs::write(cache_path, json)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::AspectRatio;
+    use tempfile::tempdir;
+
+    fn sample_segments(count: u32, step_ms: u64) -> Vec<TranscriptSegment> {
+        (1..=count)
+            .map(|id| TranscriptSegment {
+                id,
+                start_ms: (id as u64 - 1) * step_ms,
+                end_ms: (id as u64) * step_ms,
+                text: format!("Linea de dialogo #{id}"),
+                words: Vec::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn smoke_test_parser_detects_new_and_legacy_llama_flags() {
+        let modern_help = r#"
+          -c, --ctx-size N
+          -ngl, --n-gpu-layers N
+          -fa, --flash-attn [on|off|auto]
+          -ctk, --cache-type-k TYPE
+          -ctv, --cache-type-v TYPE
+        "#;
+        let support = parse_llama_help_flags(modern_help);
+        assert!(support.flash_attn);
+        assert!(support.flash_attn_takes_value);
+        assert!(support.cache_type_k);
+        assert!(support.cache_type_v);
+
+        let cfg = LlamaServerConfig::new(
+            PathBuf::from("llama-server.exe"),
+            PathBuf::from("qwen3-14b.gguf"),
+        );
+        let args = build_llama_server_args(&apply_flag_support(&cfg, &support));
+        assert!(args.windows(2).any(|w| w == ["-fa", "on"]));
+        assert!(args.windows(2).any(|w| w == ["-ctk", "q8_0"]));
+        assert!(args.windows(2).any(|w| w == ["-ctv", "q8_0"]));
+
+        // Legacy build without `-ctv` and boolean-only `-fa`
+        let legacy_help = "-c, --ctx-size N\n-ngl, --n-gpu-layers N\n-fa, --flash-attn\n";
+        let legacy_support = parse_llama_help_flags(legacy_help);
+        assert!(legacy_support.flash_attn);
+        assert!(!legacy_support.flash_attn_takes_value);
+        assert!(!legacy_support.cache_type_k);
+        assert!(!legacy_support.cache_type_v);
+
+        let legacy_args = build_llama_server_args(&apply_flag_support(&cfg, &legacy_support));
+        assert!(legacy_args.contains(&"-fa".to_string()));
+        assert!(!legacy_args.contains(&"on".to_string()));
+        assert!(!legacy_args.contains(&"-ctk".to_string()));
+        assert!(!legacy_args.contains(&"-ctv".to_string()));
+    }
+
+    #[test]
+    fn chunks_long_transcript_with_overlap() {
+        // 30 segments of 60 seconds each = 30 minutes total
+        let segs = sample_segments(30, 60_000);
+        // 10 min chunks, 1 min overlap -> step 9 min
+        let chunks = build_transcript_chunks(&segs, 10 * 60_000, 60_000);
+        assert!(chunks.len() >= 3);
+        // Verify overlap between chunk 0 and chunk 1
+        let c0_last_id = chunks[0].last().unwrap().id;
+        let c1_first_id = chunks[1].first().unwrap().id;
+        assert!(c1_first_id <= c0_last_id);
+        // Verify coverage of the final segment
+        assert_eq!(chunks.last().unwrap().last().unwrap().id, 30);
+    }
+
+    #[test]
+    fn resolves_segment_ids_clamps_bounds_and_deduplicates_overlaps() {
+        let segs = sample_segments(20, 5_000); // total 100_000 ms
+        let candidates = vec![
+            // Valid high-score clip (segments 2..=6 -> 5000..=30000 ms)
+            ClipCandidate {
+                id: "raw_1".to_string(),
+                title: "Clutch imposible".to_string(),
+                hook: "No te vas a creer esto".to_string(),
+                reason: "Arco completo".to_string(),
+                viral_score: 94,
+                start_seg_id: 2,
+                end_seg_id: 6,
+                aspect_ratio: AspectRatio::Vertical9x16,
+            },
+            // Overlapping lower-score duplicate (segments 3..=6)
+            ClipCandidate {
+                id: "raw_2".to_string(),
+                title: "Duplicado solapado".to_string(),
+                hook: "Mira esto".to_string(),
+                reason: "Solapado del bloque siguiente".to_string(),
+                viral_score: 78,
+                start_seg_id: 3,
+                end_seg_id: 6,
+                aspect_ratio: AspectRatio::Vertical9x16,
+            },
+            // Valid clip at end of VOD to test clamping (segments 19..=20 -> 90000..=100000 ms)
+            ClipCandidate {
+                id: "raw_3".to_string(),
+                title: "Final épico".to_string(),
+                hook: "Al último segundo".to_string(),
+                reason: "Remate".to_string(),
+                viral_score: 88,
+                start_seg_id: 19,
+                end_seg_id: 20,
+                aspect_ratio: AspectRatio::Vertical9x16,
+            },
+            // Invalid inverted IDs -> must be discarded
+            ClipCandidate {
+                id: "bad_1".to_string(),
+                title: "Invertido".to_string(),
+                hook: "x".to_string(),
+                reason: "x".to_string(),
+                viral_score: 99,
+                start_seg_id: 10,
+                end_seg_id: 8,
+                aspect_ratio: AspectRatio::Horizontal16x9,
+            },
+            // Invalid missing ID -> must be discarded
+            ClipCandidate {
+                id: "bad_2".to_string(),
+                title: "No existe".to_string(),
+                hook: "x".to_string(),
+                reason: "x".to_string(),
+                viral_score: 99,
+                start_seg_id: 1,
+                end_seg_id: 999,
+                aspect_ratio: AspectRatio::Horizontal16x9,
+            },
+        ];
+
+        let resolved = resolve_clip_candidates(&candidates, &segs, 100_000, 300, 300);
+        assert_eq!(resolved.len(), 3);
+        // Check padding and clamping
+        assert_eq!(resolved[0].start_ms, 4_700);
+        assert_eq!(resolved[0].end_ms, 30_300);
+        assert_eq!(resolved[2].start_ms, 89_700);
+        assert_eq!(resolved[2].end_ms, 100_000); // clamped to VOD duration
+
+        let deduped = deduplicate_overlapping_clips(resolved, 0.5, 10);
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped[0].candidate.id, "clip_01");
+        assert_eq!(deduped[0].candidate.viral_score, 94);
+        assert_eq!(deduped[1].candidate.id, "clip_02");
+        assert_eq!(deduped[1].candidate.viral_score, 88);
+    }
+
+    #[test]
+    fn parses_strict_chat_completion_and_roundtrips_cache() {
+        let http_response = r#"{
+            "choices": [
+                {
+                    "message": {
+                        "content": "{\"clips\":[{\"id\":\"clip_01\",\"title\":\"Ronda 30\",\"hook\":\"¡Cuidado atrás!\",\"reason\":\"Contexto -> tensión -> remate\",\"viral_score\":92,\"start_seg_id\":142,\"end_seg_id\":158,\"aspect_ratio\":\"9:16\"}]}"
+                    }
+                }
+            ]
+        }"#;
+
+        let parsed = parse_chat_completion_clips(http_response).unwrap();
+        assert_eq!(parsed.clips.len(), 1);
+        assert_eq!(parsed.clips[0].start_seg_id, 142);
+        assert_eq!(parsed.clips[0].end_seg_id, 158);
+        assert_eq!(parsed.clips[0].aspect_ratio, AspectRatio::Vertical9x16);
+
+        let req = build_chat_completion_request("sys", "user", true, 0.2);
+        assert_eq!(req["chat_template_kwargs"]["enable_thinking"], json!(false));
+        assert_eq!(req["response_format"]["type"], json!("json_schema"));
+
+        let dir = tempdir().unwrap();
+        let cache_path = dir.path().join(CLIPS_CACHE_FILE);
+        let resolved = vec![ResolvedClip {
+            candidate: parsed.clips[0].clone(),
+            start_ms: 120_000,
+            end_ms: 155_000,
+        }];
+        save_clips_cache(&cache_path, &resolved).unwrap();
+        let loaded = load_clips_cache(&cache_path).unwrap();
+        assert_eq!(loaded, resolved);
+    }
+}

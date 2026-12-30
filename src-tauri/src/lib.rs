@@ -1,6 +1,7 @@
 pub mod hash;
 pub mod ingest;
 pub mod models;
+pub mod ranker;
 pub mod signals;
 pub mod transcribe;
 
