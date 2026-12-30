@@ -73,9 +73,9 @@ pub fn build_filter_complex(
     match template {
         ExportTemplate::SplitFacecam => {
             let fc = clamp_facecam(facecam.unwrap_or_else(default_facecam_region));
-            // Top 1080x640 = facecam, Bottom 1080x1280 = center-cropped gameplay -> 1080x1920
+            // Reset PTS to 0.000 before `ass=` so burned subtitles stay frame-locked to audio.
             format!(
-                "[0:v]split=2[src_cam][src_game];\
+                "[0:v]setpts=PTS-STARTPTS,split=2[src_cam][src_game];\
                  [src_cam]crop=iw*{:.4}:ih*{:.4}:iw*{:.4}:ih*{:.4},scale=1080:640:force_original_aspect_ratio=increase,crop=1080:640[top];\
                  [src_game]scale=1080:1280:force_original_aspect_ratio=increase,crop=1080:1280[bot];\
                  [top][bot]vstack=inputs=2{ass_suffix}[vout]",
@@ -84,9 +84,9 @@ pub fn build_filter_complex(
         }
         ExportTemplate::SplitFacecamBlurred => {
             let fc = clamp_facecam(facecam.unwrap_or_else(default_facecam_region));
-            // Top 1080x640 = facecam, Bottom 1080x1280 = full 16:9 gameplay centered over blurred fill
+            // Reset PTS to 0.000 before `ass=` so burned subtitles stay frame-locked to audio.
             format!(
-                "[0:v]split=3[src_cam][src_bg][src_fg];\
+                "[0:v]setpts=PTS-STARTPTS,split=3[src_cam][src_bg][src_fg];\
                  [src_cam]crop=iw*{:.4}:ih*{:.4}:iw*{:.4}:ih*{:.4},scale=1080:640:force_original_aspect_ratio=increase,crop=1080:640[top];\
                  [src_bg]scale=1080:1280:force_original_aspect_ratio=increase,crop=1080:1280,boxblur=22:5[bot_blur];\
                  [src_fg]scale=1080:-2[bot_fg];\
@@ -96,9 +96,9 @@ pub fn build_filter_complex(
             )
         }
         ExportTemplate::BlurredBackground => {
-            // 1080x1920 blurred background + centered 16:9 foreground
+            // 1080x1920 blurred background + centered 16:9 foreground with PTS reset to 0.000.
             format!(
-                "[0:v]split=2[bg][fg];\
+                "[0:v]setpts=PTS-STARTPTS,split=2[bg][fg];\
                  [bg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=20:5[bg_blur];\
                  [fg]scale=1080:-2[fg_scaled];\
                  [bg_blur][fg_scaled]overlay=(W-w)/2:(H-h)/2{ass_suffix}[vout]"
@@ -106,7 +106,7 @@ pub fn build_filter_complex(
         }
         ExportTemplate::Full16x9 => {
             format!(
-                "[0:v]scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2{ass_suffix}[vout]"
+                "[0:v]setpts=PTS-STARTPTS,scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2{ass_suffix}[vout]"
             )
         }
     }
@@ -211,6 +211,8 @@ pub fn build_export_ffmpeg_args(
     args.extend(amf_encoder_args(config.encoder));
 
     args.extend([
+        "-af".to_string(),
+        "asetpts=PTS-STARTPTS".to_string(),
         "-c:a".to_string(),
         "aac".to_string(),
         "-b:a".to_string(),

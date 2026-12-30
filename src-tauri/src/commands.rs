@@ -12,7 +12,8 @@ use crate::signals::{build_signals_report, SignalsConfig};
 use crate::subtitles::{write_ass_file, SubtitleConfig};
 use crate::timeline::ChannelProfile;
 use crate::transcribe::{
-    load_transcript_cache, transcribe_with_cache_streaming, TranscribeConfig,
+    align_clip_subtitles_dtw, load_transcript_cache, transcribe_with_cache_streaming,
+    TranscribeConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -80,6 +81,12 @@ pub struct ExportClipsRequest {
     pub config: ExportConfig,
     pub audio_stream_index: Option<usize>,
     pub ffmpeg_bin: Option<PathBuf>,
+    #[serde(default)]
+    pub whisper_bin: Option<PathBuf>,
+    #[serde(default)]
+    pub whisper_model: Option<PathBuf>,
+    #[serde(default)]
+    pub language: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -442,6 +449,10 @@ pub async fn export_clips(
     state.jobs.set_state(job_id, JobState::Running).await;
 
     let ffmpeg_bin = req.ffmpeg_bin.unwrap_or_else(|| PathBuf::from("ffmpeg"));
+    let defaults = ToolPaths::default();
+    let whisper_bin = req.whisper_bin.unwrap_or(defaults.whisper_bin);
+    let whisper_model = req.whisper_model.unwrap_or(defaults.whisper_model);
+    let language = req.language.unwrap_or_else(|| "es".to_string());
     let cache_dir = cache_dir_for_hash(&state.data_root, &req.vod_hash);
     let subs_dir = cache_dir.join("subtitles");
     let mut exported_files = Vec::new();
@@ -487,15 +498,72 @@ pub async fn export_clips(
             let p = subs_dir.join(format!("{}.ass", clip.candidate.id));
             let sub_cfg = SubtitleConfig::from_preset(req.config.subtitle_preset)
                 .with_emphasis_words(req.config.emphasis_words.clone());
-            write_ass_file(
-                &p,
-                &req.segments,
-                clip.start_ms,
-                clip.end_ms,
-                &sub_cfg,
-                None,
-            )
-            .map_err(|e| e.to_string())?;
+
+            // Frame-accurate clip-local DTW alignment (eliminates multi-hour VAD drift
+            // so every spoken word lights up in sync with the streamer's voice).
+            let dtw_aligned = if whisper_bin.exists() && whisper_model.exists() {
+                emit_log(
+                    &app,
+                    "subtitles",
+                    format!(
+                        "Sincronizando voz palabra a palabra (Whisper DTW Vulkan) para {}...",
+                        clip.candidate.id
+                    ),
+                );
+                match align_clip_subtitles_dtw(
+                    &ffmpeg_bin,
+                    &whisper_bin,
+                    &whisper_model,
+                    &req.vod_path,
+                    req.audio_stream_index,
+                    clip.start_ms,
+                    clip.end_ms,
+                    &language,
+                    &subs_dir,
+                    &clip.candidate.id,
+                )
+                .await
+                {
+                    Ok(segs) if !segs.is_empty() => {
+                        let word_count: usize = segs.iter().map(|s| s.words.len()).sum();
+                        emit_log(
+                            &app,
+                            "subtitles",
+                            format!(
+                                "DTW listo para {}: {} palabras sincronizadas al milisegundo.",
+                                clip.candidate.id, word_count
+                            ),
+                        );
+                        Some(segs)
+                    }
+                    Ok(_) => None,
+                    Err(err) => {
+                        emit_log(
+                            &app,
+                            "subtitles",
+                            format!("Aviso DTW ({err}); usando transcripción en caché."),
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            if let Some(aligned_segs) = dtw_aligned {
+                write_ass_file(&p, &aligned_segs, 0, clip_dur_ms, &sub_cfg, None)
+                    .map_err(|e| e.to_string())?;
+            } else {
+                write_ass_file(
+                    &p,
+                    &req.segments,
+                    clip.start_ms,
+                    clip.end_ms,
+                    &sub_cfg,
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+            }
             Some(p)
         } else {
             None

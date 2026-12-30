@@ -449,6 +449,9 @@ export default function App() {
           config: exportConfig,
           audio_stream_index: metadata.game_stream_index ?? metadata.mic_stream_index,
           ffmpeg_bin: tools.ffmpeg_bin,
+          whisper_bin: tools.whisper_bin,
+          whisper_model: tools.whisper_model,
+          language,
         },
       });
     } catch (err) {

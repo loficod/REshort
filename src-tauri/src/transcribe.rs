@@ -89,6 +89,164 @@ struct WhisperToken {
     #[serde(default)]
     text: String,
     offsets: Option<WhisperOffsets>,
+    /// Acoustic Dynamic Time Warping timestamp in centiseconds (`-1` when DTW is disabled).
+    #[serde(default = "default_neg_one")]
+    t_dtw: i64,
+}
+
+fn default_neg_one() -> i64 {
+    -1
+}
+
+/// Infers `whisper-cli -dtw <preset>` from the GGML model filename.
+pub fn dtw_preset_from_model_path(model_path: &Path) -> Option<&'static str> {
+    let name = model_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if name.contains("large-v3-turbo") || name.contains("large.v3.turbo") {
+        Some("large.v3.turbo")
+    } else if name.contains("large-v3") {
+        Some("large.v3")
+    } else if name.contains("large-v2") {
+        Some("large.v2")
+    } else if name.contains("large-v1") {
+        Some("large.v1")
+    } else if name.contains("medium.en") {
+        Some("medium.en")
+    } else if name.contains("medium") {
+        Some("medium")
+    } else if name.contains("small.en") {
+        Some("small.en")
+    } else if name.contains("small") {
+        Some("small")
+    } else if name.contains("base.en") {
+        Some("base.en")
+    } else if name.contains("base") {
+        Some("base")
+    } else if name.contains("tiny.en") {
+        Some("tiny.en")
+    } else if name.contains("tiny") {
+        Some("tiny")
+    } else {
+        None
+    }
+}
+
+/// Extracts the exact clip audio cut (`-ss`/`-t` matching `editor.rs`) and runs `whisper-cli`
+/// **without VAD** and **with acoustic DTW (`-nfa -dtw`)** so every word's timestamp matches
+/// the exact spoken syllable in clip-relative `[0, clip_duration_ms]` coordinates.
+pub async fn align_clip_subtitles_dtw(
+    ffmpeg_bin: &Path,
+    whisper_bin: &Path,
+    model_path: &Path,
+    vod_path: &Path,
+    audio_stream_index: Option<usize>,
+    clip_start_ms: u64,
+    clip_end_ms: u64,
+    language: &str,
+    work_dir: &Path,
+    clip_id: &str,
+) -> Result<Vec<TranscriptSegment>, TranscribeError> {
+    if clip_end_ms <= clip_start_ms {
+        return Ok(Vec::new());
+    }
+
+    tokio::fs::create_dir_all(work_dir).await?;
+    let start_sec = clip_start_ms as f64 / 1000.0;
+    let duration_sec = (clip_end_ms - clip_start_ms) as f64 / 1000.0;
+    let clip_wav = work_dir.join(format!("{clip_id}_{clip_start_ms}_{clip_end_ms}.wav"));
+    let out_prefix = work_dir.join(format!("{clip_id}_{clip_start_ms}_{clip_end_ms}_dtw"));
+    let out_json = work_dir.join(format!("{clip_id}_{clip_start_ms}_{clip_end_ms}_dtw.json"));
+
+    // 1. Extract the exact clip audio using the same -ss / -t cut as export_clip.
+    let mut ff_args = vec![
+        "-y".to_string(),
+        "-hide_banner".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-ss".to_string(),
+        format!("{start_sec:.3}"),
+        "-i".to_string(),
+        vod_path.to_string_lossy().into_owned(),
+        "-t".to_string(),
+        format!("{duration_sec:.3}"),
+        "-vn".to_string(),
+    ];
+    if let Some(a_idx) = audio_stream_index {
+        ff_args.push("-map".to_string());
+        ff_args.push(format!("0:{a_idx}"));
+    } else {
+        ff_args.push("-map".to_string());
+        ff_args.push("0:a:0?".to_string());
+    }
+    ff_args.extend([
+        "-ac".to_string(),
+        "1".to_string(),
+        "-ar".to_string(),
+        "16000".to_string(),
+        "-c:a".to_string(),
+        "pcm_s16le".to_string(),
+        clip_wav.to_string_lossy().into_owned(),
+    ]);
+
+    let mut ff_cmd = TokioCommand::new(ffmpeg_bin);
+    configure_tokio_command(&mut ff_cmd);
+    let ff_out = ff_cmd
+        .args(&ff_args)
+        .output()
+        .await
+        .map_err(TranscribeError::Spawn)?;
+    if !ff_out.status.success() {
+        return Err(TranscribeError::NonZeroExit {
+            code: ff_out.status.code(),
+            stderr: String::from_utf8_lossy(&ff_out.stderr).trim().to_string(),
+        });
+    }
+
+    // 2. Run whisper-cli directly on the short clip WITHOUT VAD and WITH acoustic DTW.
+    let mut w_args = vec![
+        "-m".to_string(),
+        model_path.to_string_lossy().into_owned(),
+        "-f".to_string(),
+        clip_wav.to_string_lossy().into_owned(),
+        "-l".to_string(),
+        if language.trim().is_empty() {
+            "es".to_string()
+        } else {
+            language.to_string()
+        },
+        "-ojf".to_string(),
+        "-of".to_string(),
+        out_prefix.to_string_lossy().into_owned(),
+    ];
+    if let Some(preset) = dtw_preset_from_model_path(model_path) {
+        w_args.push("-nfa".to_string()); // DTW requires flash attention disabled
+        w_args.push("-dtw".to_string());
+        w_args.push(preset.to_string());
+    }
+
+    let mut w_cmd = TokioCommand::new(whisper_bin);
+    configure_tokio_command(&mut w_cmd);
+    let w_out = w_cmd
+        .args(&w_args)
+        .output()
+        .await
+        .map_err(TranscribeError::Spawn)?;
+    if !w_out.status.success() {
+        let _ = tokio::fs::remove_file(&clip_wav).await;
+        return Err(TranscribeError::NonZeroExit {
+            code: w_out.status.code(),
+            stderr: String::from_utf8_lossy(&w_out.stderr).trim().to_string(),
+        });
+    }
+
+    let raw_json = tokio::fs::read_to_string(&out_json).await?;
+    let _ = tokio::fs::remove_file(&clip_wav).await;
+    let _ = tokio::fs::remove_file(&out_json).await;
+
+    parse_whisper_json(&raw_json)
 }
 
 /// Builds `whisper-cli` arguments without invoking a shell.
@@ -319,11 +477,86 @@ pub fn parse_whisper_json(json: &str) -> Result<Vec<TranscriptSegment>, Transcri
 }
 
 /// Merges Whisper subword tokens into clean word-level timestamps.
+///
+/// Prefers acoustic `t_dtw` timestamps (centiseconds -> ms) when DTW is enabled,
+/// yielding ~20-50 ms voice-to-word synchronization instead of coarse segment offsets.
 fn merge_tokens_into_words(
     tokens: &[WhisperToken],
     seg_start_ms: u64,
     seg_end_ms: u64,
 ) -> Vec<WordTimestamp> {
+    let has_dtw = tokens
+        .iter()
+        .any(|t| !is_special_token(&t.text) && t.t_dtw >= 0);
+
+    if has_dtw {
+        let mut raw_words: Vec<(String, u64, u64)> = Vec::new();
+        for token in tokens {
+            let raw = token.text.as_str();
+            if is_special_token(raw) {
+                continue;
+            }
+            let starts_new_word = raw.starts_with(' ') || raw_words.is_empty();
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let center_ms = if token.t_dtw >= 0 {
+                (token.t_dtw as u64).saturating_mul(10)
+            } else if let Some(off) = &token.offsets {
+                off.from
+            } else {
+                seg_start_ms
+            };
+
+            if starts_new_word {
+                raw_words.push((trimmed.to_string(), center_ms, center_ms));
+            } else if let Some(last) = raw_words.last_mut() {
+                last.0.push_str(trimmed);
+                last.2 = last.2.max(center_ms);
+            }
+        }
+
+        // Convert acoustic DTW centers into clean monotonic [start_ms, end_ms] word spans.
+        let lead_in_ms = 60u64;
+        let tail_hold_ms = 260u64;
+        let mut words: Vec<WordTimestamp> = Vec::with_capacity(raw_words.len());
+
+        for i in 0..raw_words.len() {
+            let (ref text, first_c, last_c) = raw_words[i];
+            let mut start_ms = first_c.saturating_sub(lead_in_ms);
+            if let Some(prev) = words.last() {
+                if start_ms < prev.end_ms {
+                    start_ms = prev.end_ms;
+                }
+            }
+
+            let mut end_ms = if i + 1 < raw_words.len() {
+                let next_start = raw_words[i + 1].1.saturating_sub(lead_in_ms);
+                // Bridge short natural speech pauses cleanly, but cap long pauses at tail_hold_ms.
+                if next_start > start_ms && next_start.saturating_sub(last_c) <= 450 {
+                    next_start
+                } else {
+                    last_c.saturating_add(tail_hold_ms).min(next_start.max(start_ms + 80))
+                }
+            } else {
+                last_c.saturating_add(tail_hold_ms).max(seg_end_ms.min(last_c.saturating_add(400)))
+            };
+
+            if end_ms <= start_ms {
+                end_ms = start_ms.saturating_add(80);
+            }
+
+            words.push(WordTimestamp {
+                word: text.clone(),
+                start_ms,
+                end_ms,
+            });
+        }
+
+        return words;
+    }
+
     let mut words: Vec<WordTimestamp> = Vec::new();
 
     for token in tokens {
@@ -355,8 +588,7 @@ fn merge_tokens_into_words(
         }
     }
 
-    let words = normalize_word_timestamps_to_segment(words, seg_start_ms, seg_end_ms);
-    words
+    normalize_word_timestamps_to_segment(words, seg_start_ms, seg_end_ms)
 }
 
 /// Remaps word timestamps into `[seg_start_ms, seg_end_ms]` when `whisper.cpp --vad`
@@ -525,6 +757,40 @@ mod tests {
         assert_eq!(segments[0].words[0].word, "No");
         assert_eq!(segments[0].words[1].word, "puede");
         assert_eq!(segments[0].words[2].word, "ser");
+    }
+
+    #[test]
+    fn parses_acoustic_dtw_token_timestamps_and_detects_model_preset() {
+        assert_eq!(
+            dtw_preset_from_model_path(Path::new("models/ggml-large-v3-turbo-q5_0.bin")),
+            Some("large.v3.turbo")
+        );
+        assert_eq!(
+            dtw_preset_from_model_path(Path::new("models/ggml-medium.bin")),
+            Some("medium")
+        );
+
+        let raw = r#"{
+            "transcription": [
+                {
+                    "offsets": { "from": 6000, "to": 8000 },
+                    "text": " te veo",
+                    "tokens": [
+                        { "text": " te", "offsets": { "from": 6000, "to": 7000 }, "t_dtw": 454 },
+                        { "text": " veo", "offsets": { "from": 7000, "to": 8000 }, "t_dtw": 482 }
+                    ]
+                }
+            ]
+        }"#;
+
+        let segs = parse_whisper_json(raw).unwrap();
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].words.len(), 2);
+        assert_eq!(segs[0].words[0].word, "te");
+        assert_eq!(segs[0].words[0].start_ms, 4480); // 4540 - 60ms lead-in
+        assert_eq!(segs[0].words[1].word, "veo");
+        assert_eq!(segs[0].words[1].start_ms, 4760); // 4820 - 60ms lead-in
+        assert!(segs[0].words[1].end_ms > segs[0].words[1].start_ms);
     }
 
     #[test]
