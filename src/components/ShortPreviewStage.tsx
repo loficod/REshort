@@ -1,4 +1,4 @@
-import { Eye, Film, Smartphone, Sparkles } from "lucide-react";
+import { Download, Eye, Film, Smartphone, Sparkles } from "lucide-react";
 import { useEffect, useState } from "react";
 import {
   ExportTemplate,
@@ -16,7 +16,9 @@ interface ShortPreviewStageProps {
   subtitlePreset: SubtitleStylePreset;
   emphasisWords: string[];
   activeClip: ResolvedClip | null;
+  busy: boolean;
   onClearVideo: () => void;
+  onExportActiveClip: () => void;
 }
 
 const SAMPLE_WORDS = ["¡NO", "PUEDE", "SER", "ESTE", "CLUTCH!"];
@@ -30,7 +32,9 @@ export function ShortPreviewStage({
   subtitlePreset,
   emphasisWords,
   activeClip,
+  busy,
   onClearVideo,
+  onExportActiveClip,
 }: ShortPreviewStageProps) {
   const [showSafeZone, setShowSafeZone] = useState(true);
   const [activeWordIdx, setActiveWordIdx] = useState(0);
@@ -329,14 +333,29 @@ export function ShortPreviewStage({
         </div>
       </div>
 
-      {/* Caption style badge below bezel */}
-      <div className="flex w-full items-center justify-center gap-2 text-[11px] text-white/55">
-        <Sparkles className="h-3.5 w-3.5 text-amber-300" />
-        <span>
-          {burnSubtitles
-            ? "Subtítulos dinámicos activos · vista previa animada"
-            : "Subtítulos desactivados"}
-        </span>
+      {/* Caption style badge + Quick Single-Clip Export */}
+      <div className="flex w-full items-center justify-between gap-2 text-[11px] text-white/55">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <Sparkles className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+          <span className="truncate">
+            {burnSubtitles
+              ? "Subtítulos dinámicos activos"
+              : "Subtítulos desactivados"}
+          </span>
+        </div>
+
+        {activeClip && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onExportActiveClip}
+            className="liquid-btn-primary inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-bold disabled:opacity-40 transition"
+            title={`Exportar únicamente ${activeClip.candidate.id}`}
+          >
+            <Download className="h-3 w-3" />
+            Exportar solo {activeClip.candidate.id}
+          </button>
+        )}
       </div>
     </div>
   );

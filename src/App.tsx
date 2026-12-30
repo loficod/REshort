@@ -2,6 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
   Camera,
+  CheckCircle2,
+  Circle,
   Cpu,
   Download,
   Film,
@@ -399,11 +401,25 @@ export default function App() {
     }
   };
 
-  const handleExportSelected = async () => {
+  const selectAllClips = () => {
+    const next: Record<string, boolean> = {};
+    for (const c of clips) next[c.candidate.id] = true;
+    setSelectedIds(next);
+  };
+
+  const clearSelectedClips = () => {
+    setSelectedIds({});
+  };
+
+  const selectOnlyActiveClip = () => {
+    if (!activeClip) return;
+    setSelectedIds({ [activeClip.candidate.id]: true });
+  };
+
+  const runExport = async (toExport: ResolvedClip[]) => {
     if (!metadata || !isTauriEnv()) return;
-    const toExport = clips.filter((c) => selectedIds[c.candidate.id]);
     if (toExport.length === 0) {
-      setErrorMsg("Marca al menos un clip en la pestaña 'Clips Virales' para exportar.");
+      setErrorMsg("Selecciona al menos un clip específico para exportar.");
       return;
     }
 
@@ -411,6 +427,7 @@ export default function App() {
     setExporting(true);
     setErrorMsg(null);
     setFfmpegProgress(null);
+    setActiveTab("export");
     setBatchProgress({
       job_id: "",
       clip_index: 1,
@@ -460,6 +477,16 @@ export default function App() {
       setBusy(false);
       setExporting(false);
     }
+  };
+
+  const handleExportSelected = async () => {
+    const toExport = clips.filter((c) => selectedIds[c.candidate.id]);
+    await runExport(toExport);
+  };
+
+  const handleExportSingleClip = async (clip: ResolvedClip) => {
+    setActiveClipId(clip.candidate.id);
+    await runExport([clip]);
   };
 
   const handleCancel = async () => {
@@ -737,6 +764,51 @@ export default function App() {
                 />
               )}
 
+              {clips.length > 0 && (
+                <div className="liquid-glass-soft flex flex-wrap items-center justify-between gap-2 rounded-2xl px-4 py-2.5">
+                  <div className="text-xs text-white/80">
+                    <span className="font-semibold text-emerald-300">{checkedCount}</span> de{" "}
+                    <span className="font-semibold text-white">{clips.length}</span> clips
+                    seleccionados para exportar
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={selectAllClips}
+                      className="rounded-full border border-white/12 bg-white/5 px-3 py-1 text-[11px] font-medium text-white/80 hover:bg-white/15 transition"
+                    >
+                      Todos
+                    </button>
+                    <button
+                      type="button"
+                      onClick={clearSelectedClips}
+                      className="rounded-full border border-white/12 bg-white/5 px-3 py-1 text-[11px] font-medium text-white/80 hover:bg-white/15 transition"
+                    >
+                      Ninguno
+                    </button>
+                    {activeClip && (
+                      <button
+                        type="button"
+                        onClick={selectOnlyActiveClip}
+                        className="rounded-full border border-amber-400/35 bg-amber-400/12 px-3 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-400/20 transition"
+                      >
+                        Solo {activeClip.candidate.id}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={checkedCount === 0}
+                      onClick={() => setActiveTab("export")}
+                      className="liquid-btn-primary inline-flex items-center gap-1 rounded-full px-3.5 py-1 text-[11px] font-bold disabled:opacity-40"
+                    >
+                      <Download className="h-3 w-3" />
+                      Ir a Exportar ({checkedCount})
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {clips.length === 0 ? (
                 <div className="liquid-glass-soft flex flex-col items-center justify-center rounded-2xl p-10 text-center">
                   <Sparkles className="h-9 w-9 text-amber-300/60" />
@@ -756,6 +828,7 @@ export default function App() {
                       clip={clip}
                       active={activeClip?.candidate.id === clip.candidate.id}
                       checked={!!selectedIds[clip.candidate.id]}
+                      busy={busy}
                       onSelect={() => setActiveClipId(clip.candidate.id)}
                       onToggleCheck={() =>
                         setSelectedIds((prev) => ({
@@ -764,6 +837,7 @@ export default function App() {
                         }))
                       }
                       onPreview={() => handlePreview(clip)}
+                      onExportSingle={() => handleExportSingleClip(clip)}
                     />
                   ))}
                 </div>
@@ -825,6 +899,81 @@ export default function App() {
                   </div>
                 </div>
 
+                {/* Specific Clip Selector directly in the Export panel */}
+                {clips.length > 0 && (
+                  <div className="rounded-2xl border border-white/10 bg-black/30 p-3 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-white/85">
+                        Elige qué clips específicos exportar ({checkedCount}/{clips.length})
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={selectAllClips}
+                          className="rounded-full border border-white/12 bg-white/5 px-2.5 py-0.5 text-[10px] font-medium text-white/75 hover:bg-white/15"
+                        >
+                          Todos
+                        </button>
+                        <button
+                          type="button"
+                          onClick={clearSelectedClips}
+                          className="rounded-full border border-white/12 bg-white/5 px-2.5 py-0.5 text-[10px] font-medium text-white/75 hover:bg-white/15"
+                        >
+                          Ninguno
+                        </button>
+                        {activeClip && (
+                          <button
+                            type="button"
+                            onClick={selectOnlyActiveClip}
+                            className="rounded-full border border-amber-400/35 bg-amber-400/12 px-2.5 py-0.5 text-[10px] font-medium text-amber-200 hover:bg-amber-400/20"
+                          >
+                            Solo {activeClip.candidate.id}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="max-h-40 overflow-y-auto grid grid-cols-1 gap-1.5 sm:grid-cols-2 pr-1">
+                      {clips.map((c) => {
+                        const isChecked = !!selectedIds[c.candidate.id];
+                        const dur = ((c.end_ms - c.start_ms) / 1000).toFixed(0);
+                        return (
+                          <button
+                            key={c.candidate.id}
+                            type="button"
+                            onClick={() =>
+                              setSelectedIds((prev) => ({
+                                ...prev,
+                                [c.candidate.id]: !prev[c.candidate.id],
+                              }))
+                            }
+                            className={`flex items-center gap-2 rounded-xl border px-2.5 py-1.5 text-left transition ${
+                              isChecked
+                                ? "border-emerald-400/45 bg-emerald-400/12 text-white"
+                                : "border-white/8 bg-white/[0.03] text-white/50 hover:text-white/80"
+                            }`}
+                          >
+                            {isChecked ? (
+                              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-300" />
+                            ) : (
+                              <Circle className="h-3.5 w-3.5 shrink-0" />
+                            )}
+                            <span className="font-mono text-[10px] text-amber-200/80 shrink-0">
+                              {c.candidate.id}
+                            </span>
+                            <span className="truncate text-[11px] flex-1">
+                              {c.candidate.title}
+                            </span>
+                            <span className="font-mono text-[10px] text-white/40 shrink-0">
+                              {dur}s
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
                 <div className="flex gap-2">
                   <input
                     type="text"
@@ -842,19 +991,31 @@ export default function App() {
                   </button>
                 </div>
 
-                <button
-                  type="button"
-                  disabled={busy || checkedCount === 0}
-                  onClick={handleExportSelected}
-                  className="liquid-btn-primary flex w-full items-center justify-center gap-2 rounded-2xl px-5 py-3 text-xs font-bold transition-all disabled:opacity-40"
-                >
-                  <Download className="h-4 w-4" />
-                  {exporting
-                    ? "Editando y renderizando con AMD AMF..."
-                    : `Exportar ${checkedCount} clip${checkedCount === 1 ? "" : "s"} en ${
-                        template === "full16x9" ? "16:9" : "9:16"
-                      }`}
-                </button>
+                <div className="flex flex-col gap-2 sm:flex-row">
+                  <button
+                    type="button"
+                    disabled={busy || checkedCount === 0}
+                    onClick={handleExportSelected}
+                    className="liquid-btn-primary flex flex-1 items-center justify-center gap-2 rounded-2xl px-5 py-3 text-xs font-bold transition-all disabled:opacity-40"
+                  >
+                    <Download className="h-4 w-4" />
+                    {exporting
+                      ? "Editando y renderizando con AMD AMF..."
+                      : `Exportar ${checkedCount} clip${checkedCount === 1 ? "" : "s"} seleccionado${checkedCount === 1 ? "" : "s"}`}
+                  </button>
+
+                  {activeClip && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => handleExportSingleClip(activeClip)}
+                      className="inline-flex items-center justify-center gap-2 rounded-2xl border border-white/15 bg-white/10 px-4 py-3 text-xs font-semibold text-white hover:bg-white/18 disabled:opacity-40 transition"
+                    >
+                      <Download className="h-4 w-4 text-amber-300" />
+                      Solo {activeClip.candidate.id}
+                    </button>
+                  )}
+                </div>
 
                 {(exporting || batchProgress) && (
                   <div className="rounded-2xl border border-white/12 bg-black/40 p-3.5 space-y-2">
@@ -908,7 +1069,11 @@ export default function App() {
             subtitlePreset={subtitlePreset}
             emphasisWords={emphasisWords}
             activeClip={activeClip}
+            busy={busy}
             onClearVideo={() => setPreviewVideoUrl(null)}
+            onExportActiveClip={() => {
+              if (activeClip) handleExportSingleClip(activeClip);
+            }}
           />
         </aside>
       </main>
