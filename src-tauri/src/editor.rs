@@ -1,4 +1,6 @@
-use crate::models::{ExportConfig, ExportTemplate, FacecamRegion, ResolvedClip, VideoEncoder};
+use crate::models::{
+    ExportConfig, ExportTemplate, FacecamRegion, FloatingCamLayout, ResolvedClip, VideoEncoder,
+};
 use crate::proc_util::configure_tokio_command;
 use crate::subtitles::escape_ffmpeg_ass_path;
 use serde::{Deserialize, Serialize};
@@ -58,12 +60,18 @@ fn clamp_facecam(region: FacecamRegion) -> FacecamRegion {
     }
 }
 
+fn round_even(v: f32, min: u32, max: u32) -> u32 {
+    let clamped = (v.round() as u32).clamp(min, max);
+    clamped & !1
+}
+
 /// Builds the FFmpeg `-filter_complex` graph for the chosen export template and optional `.ass` subtitles.
 ///
 /// Output video stream label is always `[vout]`.
 pub fn build_filter_complex(
     template: ExportTemplate,
     facecam: Option<FacecamRegion>,
+    floating_layout: Option<FloatingCamLayout>,
     ass_path: Option<&Path>,
 ) -> String {
     let ass_suffix = ass_path
@@ -71,6 +79,35 @@ pub fn build_filter_complex(
         .unwrap_or_default();
 
     match template {
+        ExportTemplate::CapcutFloatingCam => {
+            let fc = clamp_facecam(facecam.unwrap_or_else(default_facecam_region));
+            let layout = floating_layout.unwrap_or_default();
+
+            let game_h = round_even(1920.0 * layout.gameplay_height_ratio.clamp(0.45, 0.78), 864, 1500);
+            let game_y = 1920 - game_h;
+
+            let cam_w = round_even(1080.0 * layout.cam_width_ratio.clamp(0.40, 0.80), 432, 864);
+            // Preserve a clean 4:3 portrait-friendly streamer cam box (matching the CapCut reference).
+            let cam_h = round_even((cam_w as f32) * 0.74, 320, 680);
+            let cam_x = (1080 - cam_w) / 2;
+            let cam_y = round_even(1920.0 * layout.cam_y_ratio.clamp(0.08, 0.40), 150, 760);
+
+            // Subtle drop shadow behind the floating facecam (offset slightly down-left like CapCut).
+            let sh_w = cam_w + 14;
+            let sh_h = cam_h + 14;
+            let sh_x = cam_x.saturating_sub(14);
+            let sh_y = cam_y + 12;
+
+            format!(
+                "[0:v]setpts=PTS-STARTPTS,split=3[src_bg][src_game][src_cam];\
+                 [src_bg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=28:6[bg];\
+                 [src_game]scale=1080:{game_h}:force_original_aspect_ratio=increase,crop=1080:{game_h}[game];\
+                 [bg][game]overlay=0:{game_y},drawbox=x={sh_x}:y={sh_y}:w={sh_w}:h={sh_h}:color=black@0.45:t=fill[base];\
+                 [src_cam]crop=iw*{:.4}:ih*{:.4}:iw*{:.4}:ih*{:.4},scale={cam_w}:{cam_h}:force_original_aspect_ratio=increase,crop={cam_w}:{cam_h}[cam];\
+                 [base][cam]overlay={cam_x}:{cam_y}{ass_suffix}[vout]",
+                fc.width, fc.height, fc.x, fc.y
+            )
+        }
         ExportTemplate::SplitFacecam => {
             let fc = clamp_facecam(facecam.unwrap_or_else(default_facecam_region));
             // Reset PTS to 0.000 before `ass=` so burned subtitles stay frame-locked to audio.
@@ -180,7 +217,12 @@ pub fn build_export_ffmpeg_args(
     let start_sec = clip.start_ms as f64 / 1000.0;
     let duration_sec = (clip.end_ms - clip.start_ms) as f64 / 1000.0;
     let active_ass = if config.burn_subtitles { ass_path } else { None };
-    let filter_complex = build_filter_complex(config.template, config.facecam_region, active_ass);
+    let filter_complex = build_filter_complex(
+        config.template,
+        config.facecam_region,
+        config.floating_cam_layout,
+        active_ass,
+    );
 
     let mut args = vec![
         "-y".to_string(),
@@ -458,6 +500,7 @@ mod tests {
                 width: 0.28,
                 height: 0.30,
             }),
+            floating_cam_layout: None,
             output_dir: PathBuf::from(r"C:\Exports"),
             padding_start_ms: 300,
             padding_end_ms: 300,
@@ -475,6 +518,7 @@ mod tests {
                 width: 0.28,
                 height: 0.30,
             }),
+            None,
             Some(ass),
         );
         assert!(graph.contains("vstack=inputs=2"));
@@ -482,17 +526,24 @@ mod tests {
     }
 
     #[test]
-    fn builds_blurred_background_split_blurred_and_full_16x9_filters() {
-        let blur = build_filter_complex(ExportTemplate::BlurredBackground, None, None);
+    fn builds_blurred_background_split_blurred_capcut_floating_and_full_16x9_filters() {
+        let blur = build_filter_complex(ExportTemplate::BlurredBackground, None, None, None);
         assert!(blur.contains("boxblur=20:5"));
         assert!(blur.contains("overlay=(W-w)/2:(H-h)/2[vout]"));
 
-        let split_blur = build_filter_complex(ExportTemplate::SplitFacecamBlurred, None, None);
+        let split_blur =
+            build_filter_complex(ExportTemplate::SplitFacecamBlurred, None, None, None);
         assert!(split_blur.contains("split=3[src_cam][src_bg][src_fg]"));
         assert!(split_blur.contains("boxblur=22:5[bot_blur]"));
         assert!(split_blur.contains("vstack=inputs=2[vout]"));
 
-        let full = build_filter_complex(ExportTemplate::Full16x9, None, None);
+        let capcut = build_filter_complex(ExportTemplate::CapcutFloatingCam, None, None, None);
+        assert!(capcut.contains("boxblur=28:6[bg]"));
+        assert!(capcut.contains("drawbox="));
+        assert!(capcut.contains("[base][cam]overlay="));
+        assert!(capcut.ends_with("[vout]"));
+
+        let full = build_filter_complex(ExportTemplate::Full16x9, None, None, None);
         assert!(full.contains("scale=1920:1080"));
         assert!(full.ends_with("[vout]"));
     }

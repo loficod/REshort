@@ -31,6 +31,7 @@ import {
   ExportTemplate,
   FacecamRegion,
   FfmpegProgress,
+  FloatingCamLayout,
   formatEta,
   formatSecClock,
   InspectVodResult,
@@ -67,6 +68,12 @@ const DEFAULT_TOOLS: ToolPaths = {
 
 type WorkspaceTab = "framing" | "clips" | "export";
 
+const DEFAULT_FLOATING_LAYOUT: FloatingCamLayout = {
+  gameplay_height_ratio: 0.65,
+  cam_width_ratio: 0.58,
+  cam_y_ratio: 0.195,
+};
+
 const LAYOUT_OPTIONS: Array<{
   id: ExportTemplate;
   title: string;
@@ -74,15 +81,21 @@ const LAYOUT_OPTIONS: Array<{
   badge: string;
 }> = [
   {
-    id: "split_facecam",
-    title: "Cámara + Juego Zoom",
-    desc: "Tu cámara arriba y el gameplay llenando todo el espacio inferior",
-    badge: "9:16",
+    id: "capcut_floating_cam",
+    title: "Tu Estilo CapCut (Cámara Flotante)",
+    desc: "Cámara centrada flotando con sombra, juego más amplio abajo y duplicado difuminado arriba",
+    badge: "9:16 PRO",
   },
   {
     id: "split_facecam_blurred",
-    title: "Cámara + Juego Difuminado",
-    desc: "Tu cámara arriba y el juego completo abajo con bordes difuminados",
+    title: "Cámara Arriba + Juego Difuminado",
+    desc: "Tu cámara fija en el tercio superior y juego 16:9 completo abajo con bordes difuminados",
+    badge: "9:16",
+  },
+  {
+    id: "split_facecam",
+    title: "Cámara Arriba + Juego Zoom",
+    desc: "Tu cámara arriba y el gameplay llenando todo el espacio inferior",
     badge: "9:16",
   },
   {
@@ -122,7 +135,10 @@ export default function App() {
   const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
   const [previewVideoUrl, setPreviewVideoUrl] = useState<string | null>(null);
 
-  const [template, setTemplate] = useState<ExportTemplate>("split_facecam_blurred");
+  const [template, setTemplate] = useState<ExportTemplate>("capcut_floating_cam");
+  const [floatingLayout, setFloatingLayout] = useState<FloatingCamLayout>(
+    DEFAULT_FLOATING_LAYOUT
+  );
   const [encoder, setEncoder] = useState<VideoEncoder>("h264_amf");
   const [burnSubtitles, setBurnSubtitles] = useState(true);
   const [subtitlePreset, setSubtitlePreset] = useState<SubtitleStylePreset>("hormozi_pop");
@@ -448,9 +464,13 @@ export default function App() {
       subtitle_preset: subtitlePreset,
       emphasis_words: emphasisWords,
       facecam_region:
-        template === "split_facecam" || template === "split_facecam_blurred"
+        template === "capcut_floating_cam" ||
+        template === "split_facecam" ||
+        template === "split_facecam_blurred"
           ? facecam
           : null,
+      floating_cam_layout:
+        template === "capcut_floating_cam" ? floatingLayout : null,
       output_dir: outputDir,
       padding_start_ms: 300,
       padding_end_ms: 300,
@@ -731,8 +751,99 @@ export default function App() {
                 </div>
               </div>
 
+              {/* Fine proportions for CapCut Floating Cam mode */}
+              {template === "capcut_floating_cam" && (
+                <div className="liquid-glass-soft rounded-2xl p-4 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-white">
+                      Proporciones del Estilo CapCut (cámara flotante y amplitud del juego)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setFloatingLayout(DEFAULT_FLOATING_LAYOUT)}
+                      className="rounded-full border border-white/12 bg-white/5 px-2.5 py-0.5 text-[10px] text-white/70 hover:text-white"
+                    >
+                      Restablecer
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-3 text-[11px] sm:grid-cols-3">
+                    <label className="space-y-1">
+                      <span className="flex justify-between text-white/65">
+                        <span>Amplitud del juego</span>
+                        <span className="font-mono text-amber-200">
+                          {Math.round(floatingLayout.gameplay_height_ratio * 100)}%
+                        </span>
+                      </span>
+                      <input
+                        type="range"
+                        min={0.48}
+                        max={0.76}
+                        step={0.01}
+                        value={floatingLayout.gameplay_height_ratio}
+                        onChange={(e) =>
+                          setFloatingLayout({
+                            ...floatingLayout,
+                            gameplay_height_ratio: Number(e.target.value),
+                          })
+                        }
+                        className="liquid-slider w-full"
+                      />
+                    </label>
+
+                    <label className="space-y-1">
+                      <span className="flex justify-between text-white/65">
+                        <span>Tamaño de tu cámara</span>
+                        <span className="font-mono text-amber-200">
+                          {Math.round(floatingLayout.cam_width_ratio * 100)}%
+                        </span>
+                      </span>
+                      <input
+                        type="range"
+                        min={0.42}
+                        max={0.78}
+                        step={0.01}
+                        value={floatingLayout.cam_width_ratio}
+                        onChange={(e) =>
+                          setFloatingLayout({
+                            ...floatingLayout,
+                            cam_width_ratio: Number(e.target.value),
+                          })
+                        }
+                        className="liquid-slider w-full"
+                      />
+                    </label>
+
+                    <label className="space-y-1">
+                      <span className="flex justify-between text-white/65">
+                        <span>Altura de tu cámara</span>
+                        <span className="font-mono text-amber-200">
+                          {Math.round(floatingLayout.cam_y_ratio * 100)}%
+                        </span>
+                      </span>
+                      <input
+                        type="range"
+                        min={0.08}
+                        max={0.36}
+                        step={0.005}
+                        value={floatingLayout.cam_y_ratio}
+                        onChange={(e) =>
+                          setFloatingLayout({
+                            ...floatingLayout,
+                            cam_y_ratio: Number(e.target.value),
+                          })
+                        }
+                        className="liquid-slider w-full"
+                      />
+                    </label>
+                  </div>
+                </div>
+              )}
+
               {/* Interactive Draggable Facecam Cropper over REAL VOD Frame */}
-              {(template === "split_facecam" || template === "split_facecam_blurred") && (
+              {(template === "capcut_floating_cam" ||
+                template === "split_facecam" ||
+                template === "split_facecam_blurred") && (
                 <ProfileEditor
                   frameUrl={frameUrl}
                   vodDurationSec={metadata?.duration_sec ?? 0}
@@ -1065,6 +1176,7 @@ export default function App() {
             previewVideoUrl={previewVideoUrl}
             template={template}
             facecam={facecam}
+            floatingLayout={floatingLayout}
             burnSubtitles={burnSubtitles}
             subtitlePreset={subtitlePreset}
             emphasisWords={emphasisWords}

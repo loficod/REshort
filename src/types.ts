@@ -1,10 +1,17 @@
 export type AspectRatio = "9:16" | "16:9";
 export type VideoEncoder = "h264_amf" | "hevc_amf" | "av1_amf";
 export type ExportTemplate =
+  | "capcut_floating_cam"
   | "split_facecam"
   | "split_facecam_blurred"
   | "blurred_background"
   | "full16x9";
+
+export interface FloatingCamLayout {
+  gameplay_height_ratio: number;
+  cam_width_ratio: number;
+  cam_y_ratio: number;
+}
 
 export type SubtitleStylePreset =
   | "hormozi_pop"
@@ -89,6 +96,7 @@ export interface ExportConfig {
   subtitle_preset: SubtitleStylePreset;
   emphasis_words: string[];
   facecam_region: FacecamRegion | null;
+  floating_cam_layout?: FloatingCamLayout | null;
   output_dir: string;
   padding_start_ms: number;
   padding_end_ms: number;

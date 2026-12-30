@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import {
   ExportTemplate,
   FacecamRegion,
+  FloatingCamLayout,
   ResolvedClip,
   SubtitleStylePreset,
 } from "../types";
@@ -12,6 +13,7 @@ interface ShortPreviewStageProps {
   previewVideoUrl: string | null;
   template: ExportTemplate;
   facecam: FacecamRegion;
+  floatingLayout: FloatingCamLayout;
   burnSubtitles: boolean;
   subtitlePreset: SubtitleStylePreset;
   emphasisWords: string[];
@@ -28,6 +30,7 @@ export function ShortPreviewStage({
   previewVideoUrl,
   template,
   facecam,
+  floatingLayout,
   burnSubtitles,
   subtitlePreset,
   emphasisWords,
@@ -216,6 +219,54 @@ export function ShortPreviewStage({
             />
           ) : frameUrl ? (
             <>
+              {/* Signature CapCut Floating Cam: Full blurred top + wider bottom gameplay + centered floating facecam with drop shadow */}
+              {template === "capcut_floating_cam" && (() => {
+                const gameHeightPct = Math.max(45, Math.min(78, floatingLayout.gameplay_height_ratio * 100));
+                const camWidthPct = Math.max(40, Math.min(80, floatingLayout.cam_width_ratio * 100));
+                const camHeightPct = camWidthPct * 0.74 * (9 / 16);
+                const camTopPct = Math.max(8, Math.min(40, floatingLayout.cam_y_ratio * 100));
+                const camLeftPct = (100 - camWidthPct) / 2;
+
+                return (
+                  <div className="relative h-full w-full overflow-hidden bg-black">
+                    {/* Layer 1: Blurred duplicate filling top & background */}
+                    <img
+                      src={frameUrl}
+                      alt=""
+                      aria-hidden
+                      className="absolute inset-0 h-full w-full scale-115 object-cover blur-2xl brightness-90 saturate-115"
+                    />
+
+                    {/* Layer 2: Wider crisp gameplay anchored to bottom */}
+                    <div
+                      className="absolute inset-x-0 bottom-0 overflow-hidden"
+                      style={{ height: `${gameHeightPct}%` }}
+                    >
+                      <img
+                        src={frameUrl}
+                        alt="Gameplay amplio"
+                        className="h-full w-full object-cover object-center"
+                      />
+                    </div>
+
+                    {/* Layer 3: Centered floating facecam with CapCut offset shadow */}
+                    <div
+                      className="absolute z-10 overflow-hidden shadow-[-6px_7px_0px_rgba(0,0,0,0.45)]"
+                      style={{
+                        left: `${camLeftPct}%`,
+                        top: `${camTopPct}%`,
+                        width: `${camWidthPct}%`,
+                        height: `${camHeightPct}%`,
+                        backgroundImage: `url("${frameUrl}")`,
+                        backgroundSize: `${camBgSizeX}% ${camBgSizeY}%`,
+                        backgroundPosition: `${camPosX}% ${camPosY}%`,
+                        backgroundRepeat: "no-repeat",
+                      }}
+                    />
+                  </div>
+                );
+              })()}
+
               {/* Split Facecam: Top 33.3% real cropped facecam + Bottom 66.7% zoomed gameplay */}
               {template === "split_facecam" && (
                 <div className="flex h-full w-full flex-col">

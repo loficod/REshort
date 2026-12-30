@@ -169,6 +169,9 @@ impl VideoEncoder {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ExportTemplate {
+    /// 9:16 CapCut signature style: blurred gameplay background on top, wider gameplay
+    /// anchored at bottom (~65% height), and floating centered facecam with drop shadow straddling the seam.
+    CapcutFloatingCam,
     /// 9:16: Facecam top + gameplay zoomed/cropped to fill bottom.
     SplitFacecam,
     /// 9:16: Facecam top + full 16:9 gameplay centered in bottom with blurred top/bottom fill.
@@ -202,7 +205,31 @@ pub struct ExportConfig {
     #[serde(default)]
     pub emphasis_words: Vec<String>,
     pub facecam_region: Option<FacecamRegion>,
+    /// Optional floating-cam layout proportions (defaults match the CapCut signature style).
+    #[serde(default)]
+    pub floating_cam_layout: Option<FloatingCamLayout>,
     pub output_dir: PathBuf,
     pub padding_start_ms: u64,
     pub padding_end_ms: u64,
+}
+
+/// Customizable proportions for `ExportTemplate::CapcutFloatingCam`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct FloatingCamLayout {
+    /// Fraction of 1920px height occupied by the crisp bottom gameplay (`0.45..=0.78`, default `0.65`).
+    pub gameplay_height_ratio: f32,
+    /// Fraction of 1080px width occupied by the centered floating facecam (`0.40..=0.80`, default `0.58`).
+    pub cam_width_ratio: f32,
+    /// Top Y offset of the floating facecam as fraction of 1920px height (`0.08..=0.40`, default `0.195`).
+    pub cam_y_ratio: f32,
+}
+
+impl Default for FloatingCamLayout {
+    fn default() -> Self {
+        Self {
+            gameplay_height_ratio: 0.65,
+            cam_width_ratio: 0.58,
+            cam_y_ratio: 0.195,
+        }
+    }
 }
