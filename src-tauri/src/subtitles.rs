@@ -43,22 +43,19 @@ pub enum SubtitleError {
     Io(#[from] std::io::Error),
 }
 
-/// Escapes a file path for FFmpeg's `ass=` / `subtitles=` filtergraph syntax,
-/// especially handling Windows drive letters (`C:\...` -> `C\:/...`) and filter metacharacters.
+/// Escapes a file path for use inside single quotes in FFmpeg's `ass=filename='...'`
+/// filtergraph syntax on Windows and Unix.
 ///
-/// Example on Windows:
-/// `C:\Users\contr\My Videos\[clip]\sub.ass`
-/// becomes:
-/// `C\:/Users/contr/My Videos/\[clip\]/sub.ass`
+/// Inside FFmpeg's two-level filtergraph parser (`-filter_complex`), single-quoting
+/// protects spaces, brackets, commas, and semicolons at Level 1 while `\:` escapes
+/// Windows drive-letter colons (`C:\...` -> `C\:/...`) for Level 2 option parsing.
 pub fn escape_ffmpeg_ass_path(path: &Path) -> String {
     let normalized = path.to_string_lossy().replace('\\', "/");
     let mut escaped = String::with_capacity(normalized.len() + 8);
     for ch in normalized.chars() {
         match ch {
-            ':' | '\'' | '[' | ']' | ',' | ';' => {
-                escaped.push('\\');
-                escaped.push(ch);
-            }
+            ':' => escaped.push_str(r"\:"),
+            '\'' => escaped.push_str(r"'\''"),
             _ => escaped.push(ch),
         }
     }
@@ -296,7 +293,7 @@ mod tests {
         let p2 = PathBuf::from(r"D:\VODs [OBS]\it's,clip;01.ass");
         assert_eq!(
             escape_ffmpeg_ass_path(&p2),
-            r"D\:/VODs \[OBS\]/it\'s\,clip\;01.ass"
+            r"D\:/VODs [OBS]/it'\''s,clip;01.ass"
         );
     }
 

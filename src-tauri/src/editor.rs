@@ -67,7 +67,7 @@ pub fn build_filter_complex(
     ass_path: Option<&Path>,
 ) -> String {
     let ass_suffix = ass_path
-        .map(|p| format!(",ass={}", escape_ffmpeg_ass_path(p)))
+        .map(|p| format!(",ass=filename='{}'", escape_ffmpeg_ass_path(p)))
         .unwrap_or_default();
 
     match template {
@@ -461,7 +461,7 @@ mod tests {
             Some(ass),
         );
         assert!(graph.contains("vstack=inputs=2"));
-        assert!(graph.contains(r"ass=C\:/Users/contr/data/hash/clip_01.ass[vout]"));
+        assert!(graph.contains(r"ass=filename='C\:/Users/contr/data/hash/clip_01.ass'[vout]"));
     }
 
     #[test]
