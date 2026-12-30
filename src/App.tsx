@@ -44,10 +44,10 @@ const DEFAULT_FACECAM: FacecamRegion = {
 const DEFAULT_TOOLS: ToolPaths = {
   ffmpeg_bin: "ffmpeg",
   ffprobe_bin: "ffprobe",
-  whisper_bin: "src-tauri/binaries/whisper-cli.exe",
+  whisper_bin: "src-tauri/binaries/whisper/whisper-cli.exe",
   whisper_model: "models/ggml-large-v3-turbo-q5_0.bin",
-  vad_model: null,
-  llama_server_bin: "src-tauri/binaries/llama-server.exe",
+  vad_model: "models/ggml-silero-v5.1.2.bin",
+  llama_server_bin: "src-tauri/binaries/llama/llama-server.exe",
   llama_model: "models/Qwen3-14B-Q4_K_M.gguf",
 };
 

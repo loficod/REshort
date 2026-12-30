@@ -17,9 +17,14 @@
 /dist/
 /.vite/
 
-# Binarios sidecar locales (no subir ejecutables pesados)
+# Binarios sidecar y modelos locales (no subir ejecutables ni pesos GGUF/GGML)
+/models/
+/src-tauri/binaries/**/*.exe
+/src-tauri/binaries/**/*.dll
+/src-tauri/binaries/**/LICENSE*
 /src-tauri/binaries/*.exe
 /src-tauri/binaries/*.dll
+/exports/
 
 # Entorno y secretos
 .env

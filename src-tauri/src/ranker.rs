@@ -23,6 +23,8 @@ pub struct LlamaServerConfig {
     pub port: u16,
     pub ctx_size: u32,
     pub gpu_layers: i32,
+    /// Optional Vulkan device selector (e.g. `"Vulkan0"` for discrete RX 9060 XT).
+    pub device: Option<String>,
     /// Optional Flash Attention flag (`-fa on` / `-fa`), verified via smoke test before use.
     pub flash_attn: Option<String>,
     /// Optional KV cache K quantization (`-ctk q8_0`), verified via smoke test before use.
@@ -44,6 +46,7 @@ impl LlamaServerConfig {
             port: 8088,
             ctx_size: 16384,
             gpu_layers: 99,
+            device: Some("Vulkan0".to_string()),
             flash_attn: Some("on".to_string()),
             cache_type_k: Some("q8_0".to_string()),
             cache_type_v: Some("q8_0".to_string()),
@@ -65,6 +68,7 @@ pub struct LlamaFlagSupport {
     pub cache_type_v: bool,
     pub ctx_size: bool,
     pub gpu_layers: bool,
+    pub device: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -142,6 +146,7 @@ pub fn parse_llama_help_flags(help_text: &str) -> LlamaFlagSupport {
         cache_type_v: help_text.contains("--cache-type-v") || help_text.contains("-ctv"),
         ctx_size: help_text.contains("--ctx-size") || help_text.contains("-c,"),
         gpu_layers: help_text.contains("--n-gpu-layers") || help_text.contains("-ngl"),
+        device: help_text.contains("--device") || help_text.contains("-dev,"),
     }
 }
 
@@ -192,6 +197,9 @@ pub fn apply_flag_support(
     if !support.cache_type_v {
         out.cache_type_v = None;
     }
+    if !support.device {
+        out.device = None;
+    }
     out
 }
 
@@ -209,6 +217,13 @@ pub fn build_llama_server_args(config: &LlamaServerConfig) -> Vec<String> {
         "-ngl".to_string(),
         config.gpu_layers.to_string(),
     ];
+
+    if let Some(dev) = &config.device {
+        if !dev.trim().is_empty() {
+            args.push("-dev".to_string());
+            args.push(dev.clone());
+        }
+    }
 
     if let Some(fa) = &config.flash_attn {
         args.push("-fa".to_string());

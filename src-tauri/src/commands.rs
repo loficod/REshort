@@ -39,10 +39,10 @@ impl Default for ToolPaths {
         Self {
             ffmpeg_bin: PathBuf::from("ffmpeg"),
             ffprobe_bin: PathBuf::from("ffprobe"),
-            whisper_bin: PathBuf::from("src-tauri/binaries/whisper-cli.exe"),
+            whisper_bin: PathBuf::from("src-tauri/binaries/whisper/whisper-cli.exe"),
             whisper_model: PathBuf::from("models/ggml-large-v3-turbo-q5_0.bin"),
-            vad_model: None,
-            llama_server_bin: PathBuf::from("src-tauri/binaries/llama-server.exe"),
+            vad_model: Some(PathBuf::from("models/ggml-silero-v5.1.2.bin")),
+            llama_server_bin: PathBuf::from("src-tauri/binaries/llama/llama-server.exe"),
             llama_model: PathBuf::from("models/Qwen3-14B-Q4_K_M.gguf"),
         }
     }
