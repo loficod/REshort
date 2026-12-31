@@ -9,16 +9,21 @@ use crate::ingest::{extract_wav_16k_mono, probe_vod};
 use crate::jobs::{JobManager, JobState, JobStatusEvent};
 use crate::models::{
     AiProviderConfig, AiProviderKind, AiProviderPublic, ExportConfig, ProviderTestResult,
-    ResolvedClip, SignalsReport, TokenUsageReport, TranscriptSegment, VodMetadata,
+    ResolvedClip, SignalsReport, TokenUsageReport, TranscriptSegment, VideoEncoder, VodMetadata,
 };
 use crate::preview::{extract_vod_frame, remux_preview_segment, PreviewServer};
 use crate::ranker::{
-    enhance_subtitles_with_provider, load_clips_cache, rank_clips_with_provider_streaming,
-    LlamaServerConfig, MapReduceConfig, SubtitleEnhancementResponse,
+    enhance_subtitles_with_provider, load_clips_cache, plan_long_video_with_provider,
+    rank_clips_with_provider_streaming, LlamaServerConfig, MapReduceConfig,
+    SubtitleEnhancementResponse,
 };
 use crate::signals::{build_signals_report, SignalsConfig};
 use crate::subtitles::{write_ass_file, SubtitleConfig};
-use crate::timeline::ChannelProfile;
+use crate::timeline::{
+    compile_long_video_timeline, export_long_video_mp4, generate_cmx3600_edl,
+    load_long_video_plan_cache, save_long_video_plan_cache, ChannelProfile, LongVideoPlan,
+    LongVideoSettings, ResolvedLongChapter,
+};
 use crate::transcribe::{
     align_clip_subtitles_dtw, load_transcript_cache, transcribe_with_cache_streaming,
     TranscribeConfig,
@@ -124,6 +129,7 @@ pub struct CachedVodSummary {
     pub clips: Vec<ResolvedClip>,
     pub segments: Vec<TranscriptSegment>,
     pub usage: Option<TokenUsageReport>,
+    pub long_video_plan: Option<LongVideoPlan>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -806,6 +812,7 @@ pub async fn get_cache(state: State<'_, AppState>) -> Result<Vec<CachedVodSummar
         let clips = load_clips_cache(&dir.join("clips.json")).unwrap_or_default();
         let segments = load_transcript_cache(&dir.join("transcript.json")).unwrap_or_default();
         let usage = load_usage_report(&dir);
+        let long_video_plan = load_long_video_plan_cache(&dir);
 
         results.push(CachedVodSummary {
             hash: metadata.hash.clone(),
@@ -814,6 +821,7 @@ pub async fn get_cache(state: State<'_, AppState>) -> Result<Vec<CachedVodSummar
             clips,
             segments,
             usage,
+            long_video_plan,
         });
     }
 
@@ -1028,6 +1036,260 @@ pub async fn get_vod_usage(
 ) -> Result<Option<TokenUsageReport>, String> {
     let cache_dir = cache_dir_for_hash(&state.data_root, &vod_hash);
     Ok(load_usage_report(&cache_dir))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanLongVideoRequest {
+    pub vod_path: PathBuf,
+    pub vod_hash: String,
+    pub vod_duration_sec: f64,
+    pub segments: Vec<TranscriptSegment>,
+    pub settings: LongVideoSettings,
+    #[serde(default)]
+    pub selected_provider_id: Option<String>,
+    pub tools: ToolPaths,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanLongVideoResult {
+    pub plan: LongVideoPlan,
+    pub usage: Option<TokenUsageReport>,
+}
+
+/// Uses the chosen AI provider (Local Vulkan or External API) to build a 10–20 min
+/// edited YouTube narrative plan with optional silence jump-cuts and token tracking.
+#[tauri::command]
+pub async fn plan_long_video(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    req: PlanLongVideoRequest,
+) -> Result<PlanLongVideoResult, String> {
+    let provider_id = req
+        .selected_provider_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(LOCAL_PROVIDER_ID);
+    let provider = find_provider(&state.providers_config_path, provider_id)
+        .map_err(|e| e.to_string())?;
+    let _gpu_permit = state.jobs.acquire_gpu_slot().await;
+
+    let cache_dir = cache_dir_for_hash(&state.data_root, &req.vod_hash);
+    let signals: SignalsReport = tokio::fs::read_to_string(cache_dir.join("signals.json"))
+        .await
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or(SignalsReport {
+            rms_window_ms: 250,
+            silence_threshold_db: -38.0,
+            min_silence_ms: 1500,
+            peaks: Vec::new(),
+            silences: Vec::new(),
+            markers: Vec::new(),
+        });
+
+    emit_log(
+        &app,
+        "long-video",
+        format!(
+            "Planificando vídeo largo (10–20 min) con {} ({})...",
+            provider.name, provider.model
+        ),
+    );
+
+    let llama_cfg = LlamaServerConfig::new(req.tools.llama_server_bin, req.tools.llama_model);
+    let vod_duration_ms = (req.vod_duration_sec.max(0.0) * 1000.0).round() as u64;
+    let (plan, step_usage) = plan_long_video_with_provider(
+        &provider,
+        &llama_cfg,
+        &req.vod_path,
+        &req.segments,
+        &signals.peaks,
+        &signals.silences,
+        vod_duration_ms,
+        &req.settings,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let _ = save_long_video_plan_cache(&cache_dir, &plan);
+
+    let mut report = load_usage_report(&cache_dir)
+        .unwrap_or_else(|| TokenUsageReport::new(req.vod_hash.clone(), &provider));
+    report.record_stage("long_video_plan", step_usage, &provider, false);
+    let _ = save_usage_report(&cache_dir, &report);
+    let _ = app.emit("token-usage-updated", report.clone());
+
+    emit_log(
+        &app,
+        "long-video",
+        format!(
+            "Plan listo: {} capítulos · {:.1} min editados (ahorrados {:.1} s de silencio) · {} tokens.",
+            plan.chapters.len(),
+            plan.edited_duration_ms as f64 / 60_000.0,
+            plan.silences_removed_ms as f64 / 1000.0,
+            step_usage.total_tokens
+        ),
+    );
+
+    Ok(PlanLongVideoResult {
+        plan,
+        usage: Some(report),
+    })
+}
+
+/// Deterministically recompiles an edited chapter list (toggle/reorder) with current
+/// silence-trimming settings without calling any LLM (0 tokens).
+#[tauri::command]
+pub async fn recompile_long_video_plan(
+    state: State<'_, AppState>,
+    vod_path: PathBuf,
+    vod_hash: String,
+    video_title: String,
+    video_description: String,
+    chapters: Vec<ResolvedLongChapter>,
+    settings: LongVideoSettings,
+) -> Result<LongVideoPlan, String> {
+    let cache_dir = cache_dir_for_hash(&state.data_root, &vod_hash);
+    let silences = tokio::fs::read_to_string(cache_dir.join("signals.json"))
+        .await
+        .ok()
+        .and_then(|raw| serde_json::from_str::<SignalsReport>(&raw).ok())
+        .map(|s| s.silences)
+        .unwrap_or_default();
+
+    let plan = compile_long_video_timeline(
+        &vod_path,
+        video_title,
+        video_description,
+        chapters,
+        &silences,
+        &settings,
+    );
+    let _ = save_long_video_plan_cache(&cache_dir, &plan);
+    Ok(plan)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportLongVideoRequest {
+    pub vod_path: PathBuf,
+    pub vod_hash: String,
+    pub plan: LongVideoPlan,
+    pub output_dir: PathBuf,
+    pub encoder: VideoEncoder,
+    pub normalize_lufs: bool,
+    pub audio_stream_index: Option<usize>,
+    pub ffmpeg_bin: Option<PathBuf>,
+}
+
+/// Renders the compiled 10–20 minute `LongVideoPlan` into a single 16:9 MP4 using AMD AMF.
+#[tauri::command]
+pub async fn export_long_video(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    req: ExportLongVideoRequest,
+) -> Result<PathBuf, String> {
+    let (job_id, cancel_rx) = state.jobs.create_job().await;
+    let _gpu_permit = state.jobs.acquire_gpu_slot().await;
+    state.jobs.set_state(job_id, JobState::Running).await;
+
+    let ffmpeg_bin = req.ffmpeg_bin.unwrap_or_else(|| PathBuf::from("ffmpeg"));
+    let safe_name: String = req
+        .plan
+        .video_title
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
+        .collect::<String>()
+        .trim_matches('_')
+        .chars()
+        .take(56)
+        .collect();
+    let filename = if safe_name.is_empty() {
+        "REshort_Long_Video.mp4".to_string()
+    } else {
+        format!("{safe_name}.mp4")
+    };
+    let output_mp4 = req.output_dir.join(filename);
+
+    emit_job_status(
+        &app,
+        job_id,
+        JobState::Running,
+        "export",
+        0.0,
+        format!(
+            "Renderizando vídeo largo ({} cortes) con {}...",
+            req.plan.cuts_count,
+            req.encoder.ffmpeg_name()
+        ),
+    );
+    emit_log(
+        &app,
+        "long-video",
+        format!("Exportando vídeo largo a {}", output_mp4.display()),
+    );
+
+    let app_clone = app.clone();
+    let result_path = export_long_video_mp4(
+        &ffmpeg_bin,
+        &req.vod_path,
+        &req.plan,
+        req.audio_stream_index,
+        req.encoder,
+        req.normalize_lufs,
+        &output_mp4,
+        Some(cancel_rx),
+        move |progress: FfmpegProgress| {
+            let _ = app_clone.emit("ffmpeg-progress", progress);
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    state.jobs.set_state(job_id, JobState::Completed).await;
+    emit_job_status(
+        &app,
+        job_id,
+        JobState::Completed,
+        "done",
+        100.0,
+        format!("Vídeo largo exportado: {}", result_path.display()),
+    );
+    emit_log(
+        &app,
+        "long-video",
+        format!("Render finalizado: {}", result_path.display()),
+    );
+
+    Ok(result_path)
+}
+
+/// Exports a CMX3600 `.edl` rough-cut file for DaVinci Resolve / Premiere / CapCut workflows.
+#[tauri::command]
+pub async fn export_long_video_edl(
+    vod_path: PathBuf,
+    plan: LongVideoPlan,
+    output_dir: PathBuf,
+    fps: f64,
+) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(&output_dir).map_err(|e| e.to_string())?;
+    let safe_name: String = plan
+        .video_title
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
+        .collect::<String>()
+        .trim_matches('_')
+        .chars()
+        .take(56)
+        .collect();
+    let filename = if safe_name.is_empty() {
+        "REshort_Long_Video.edl".to_string()
+    } else {
+        format!("{safe_name}.edl")
+    };
+    let edl_path = output_dir.join(filename);
+    let content = generate_cmx3600_edl(&plan, &vod_path, fps);
+    std::fs::write(&edl_path, content).map_err(|e| e.to_string())?;
+    Ok(edl_path)
 }
 
 #[tauri::command]

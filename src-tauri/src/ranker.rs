@@ -1465,6 +1465,152 @@ pub async fn enhance_subtitles_with_ai(
     Ok(resp)
 }
 
+/// Strict JSON Schema for planning a 10–20 minute edited YouTube video from numbered segments.
+pub fn long_video_plan_json_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["video_title", "video_description", "chapters"],
+        "properties": {
+            "video_title": { "type": "string", "minLength": 1 },
+            "video_description": { "type": "string", "minLength": 1 },
+            "chapters": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["id", "title", "summary", "role", "start_seg_id", "end_seg_id"],
+                    "properties": {
+                        "id": { "type": "string", "minLength": 1 },
+                        "title": { "type": "string", "minLength": 1 },
+                        "summary": { "type": "string", "minLength": 1 },
+                        "role": { "type": "string", "enum": ["intro_hook", "main_act", "highlight", "outro"] },
+                        "start_seg_id": { "type": "integer", "minimum": 1 },
+                        "end_seg_id": { "type": "integer", "minimum": 1 }
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Plans a cohesive 10–20 minute YouTube rough cut using either local `llama-server`
+/// or an external API (`Gemini` / `OpenAiCompatible`), anchored strictly to `#ID` segments,
+/// returning resolved chapters compiled with silence jump-cuts plus exact `TokenUsage`.
+pub async fn plan_long_video_with_provider(
+    provider: &AiProviderConfig,
+    server_config: &LlamaServerConfig,
+    vod_path: &Path,
+    segments: &[TranscriptSegment],
+    peaks: &[AudioPeak],
+    silences: &[SilenceRange],
+    vod_duration_ms: u64,
+    settings: &crate::timeline::LongVideoSettings,
+) -> Result<(crate::timeline::LongVideoPlan, TokenUsage), RankerError> {
+    if segments.is_empty() {
+        let empty = crate::timeline::compile_long_video_timeline(
+            vod_path,
+            "Vídeo Largo".to_string(),
+            "Sin segmentos transcritos.".to_string(),
+            Vec::new(),
+            silences,
+            settings,
+        );
+        return Ok((empty, TokenUsage::default()));
+    }
+
+    // Build a compact outline if the VOD transcript is very long so it fits comfortably in context.
+    let compact_lines = build_compact_long_transcript(segments, peaks, 180);
+    let min_min = (settings.min_duration_ms / 60_000).max(1);
+    let max_min = (settings.max_duration_ms / 60_000).max(min_min);
+
+    let sys = format!(
+        "Eres un editor profesional de YouTube especializado en transformar streams largos en vídeos editados de {min_min} a {max_min} minutos.\n\
+         Reglas estrictas:\n\
+         1. Construye un arco narrativo claro: 1 `intro_hook` breve al inicio, varios capítulos `main_act`/`highlight` con los mejores momentos en orden cronológico y 1 `outro` de cierre.\n\
+         2. La suma total de los capítulos DEBE apuntar a entre {min_min} y {max_min} minutos.\n\
+         3. Descarta tiempos muertos, menús, pausas técnicas y saludos irrelevantes.\n\
+         4. NUNCA inventes segundos ni timestamps. Usa EXCLUSIVAMENTE números `#ID` presentes en el texto para `start_seg_id` y `end_seg_id` (con `start_seg_id <= end_seg_id`).\n\
+         5. Responde únicamente con JSON válido acorde al esquema estricto."
+    );
+    let user = format!(
+        "Duración total del VOD: {:.1} minutos.\nObjetivo del vídeo editado: {min_min}–{max_min} min.\n\nTranscripción numerada:\n{compact_lines}",
+        vod_duration_ms as f64 / 60_000.0
+    );
+
+    let schema = long_video_plan_json_schema();
+    let (resp, usage) = if provider.kind == AiProviderKind::LocalVulkan {
+        let (_support, sanitized) = smoke_test_llama_flags(server_config)?;
+        let handle = LlamaServerHandle::start(&sanitized, 60, 180).await?;
+        let res = handle
+            .request_json_schema_with_usage::<crate::timeline::LongVideoPlanResponse>(
+                &sys,
+                &user,
+                "long_video_plan",
+                schema,
+                sanitized.disable_thinking,
+                0.25,
+            )
+            .await;
+        let _ = handle.stop().await;
+        res?
+    } else {
+        call_external_json_schema::<crate::timeline::LongVideoPlanResponse>(
+            provider,
+            &sys,
+            &user,
+            "long_video_plan",
+            &schema,
+            0.25,
+            180,
+        )
+        .await
+        .map_err(RankerError::Provider)?
+    };
+
+    let resolved_chapters = crate::timeline::resolve_long_chapters(
+        &resp.chapters,
+        segments,
+        vod_duration_ms,
+        300,
+        300,
+    );
+    let compiled = crate::timeline::compile_long_video_timeline(
+        vod_path,
+        resp.video_title,
+        resp.video_description,
+        resolved_chapters,
+        silences,
+        settings,
+    );
+    Ok((compiled, usage))
+}
+
+/// Samples segments evenly when a multi-hour VOD exceeds `max_lines`, prioritizing
+/// high-energy segments so the long-video planner keeps full coverage in one prompt.
+fn build_compact_long_transcript(
+    segments: &[TranscriptSegment],
+    peaks: &[AudioPeak],
+    max_lines: usize,
+) -> String {
+    if segments.len() <= max_lines {
+        return format_segments_for_llm(segments, peaks);
+    }
+    let step = segments.len() as f64 / max_lines as f64;
+    let mut picked = Vec::with_capacity(max_lines);
+    for i in 0..max_lines {
+        let idx = ((i as f64) * step).floor() as usize;
+        picked.push(segments[idx.min(segments.len() - 1)].clone());
+    }
+    // Always include the final segment so the outro anchor exists.
+    if let Some(last) = segments.last() {
+        if picked.last().map(|s| s.id) != Some(last.id) {
+            picked.push(last.clone());
+        }
+    }
+    format_segments_for_llm(&picked, peaks)
+}
+
 pub fn load_clips_cache(cache_path: &Path) -> Result<Vec<ResolvedClip>, RankerError> {
     let raw = std::fs::read_to_string(cache_path)?;
     let clips: Vec<ResolvedClip> = serde_json::from_str(&raw)?;

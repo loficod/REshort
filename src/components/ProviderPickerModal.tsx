@@ -2,7 +2,7 @@ import { Cloud, Cpu, Settings2, Sparkles, X, Zap } from "lucide-react";
 import { useState } from "react";
 import { AiProviderPublic } from "../types";
 
-export type PickerMode = "analyze" | "export" | "subtitles";
+export type PickerMode = "analyze" | "export" | "subtitles" | "long_video";
 
 interface ProviderPickerModalProps {
   mode: PickerMode;
@@ -40,14 +40,18 @@ export function ProviderPickerModal({
       ? "¿Con qué IA analizamos el VOD?"
       : mode === "subtitles"
         ? "¿Con qué IA pulimos los subtítulos?"
-        : `¿Con qué IA preparamos ${clipLabel ?? "el render"}?`;
+        : mode === "long_video"
+          ? "¿Con qué IA planificamos el vídeo de 10–20 min?"
+          : `¿Con qué IA preparamos ${clipLabel ?? "el render"}?`;
 
   const subtitle =
     mode === "analyze"
       ? "Selecciona si usar tu GPU local (gratis, 100% privado) o una API externa como Gemini. Al finalizar verás los tokens consumidos."
       : mode === "subtitles"
         ? "Corrige puntuación, jerga gamer y elige palabras con efecto Pop."
-        : "El render de vídeo MP4 siempre usa tu AMD AMF local. Elige si quieres pulir los subtítulos con IA local, una API externa o renderizar directo.";
+        : mode === "long_video"
+          ? "Construirá el arco narrativo completo (Intro Hook, capítulos y cierre) anclado a IDs reales."
+          : "El render de vídeo MP4 siempre usa tu AMD AMF local. Elige si quieres pulir los subtítulos con IA local, una API externa o renderizar directo.";
 
   return (
     <div
@@ -215,9 +219,11 @@ export function ProviderPickerModal({
               ? "Iniciar análisis"
               : mode === "subtitles"
                 ? "Pulir subtítulos"
-                : skipAiOnExport
-                  ? "Renderizar ahora"
-                  : "Pulir IA y renderizar"}
+                : mode === "long_video"
+                  ? "Planificar capítulos"
+                  : skipAiOnExport
+                    ? "Renderizar ahora"
+                    : "Pulir IA y renderizar"}
           </button>
         </div>
       </div>

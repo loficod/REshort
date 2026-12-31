@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { ClipCard } from "./components/ClipCard";
+import { LongVideoStudio } from "./components/LongVideoStudio";
 import { ProfileEditor } from "./components/ProfileEditor";
 import { ProgressBar } from "./components/ProgressBar";
 import { PickerMode, ProviderPickerModal } from "./components/ProviderPickerModal";
@@ -44,9 +45,12 @@ import {
   formatSecClock,
   InspectVodResult,
   JobStatusEvent,
+  LongVideoPlan,
+  LongVideoSettings,
   PipelineLogEvent,
   ProviderTestResult,
   ResolvedClip,
+  ResolvedLongChapter,
   SubtitleEnhancementResponse,
   SubtitleStylePreset,
   TokenUsageReport,
@@ -76,7 +80,28 @@ const DEFAULT_TOOLS: ToolPaths = {
   llama_model: "models/Qwen3-14B-Q4_K_M.gguf",
 };
 
-type WorkspaceTab = "framing" | "clips" | "export";
+type WorkspaceTab = "framing" | "clips" | "export" | "long";
+
+const DEFAULT_LONG_SETTINGS: LongVideoSettings = {
+  min_duration_ms: 10 * 60 * 1000,
+  max_duration_ms: 20 * 60 * 1000,
+  trim_silences: true,
+  min_silence_ms: 1500,
+  silence_padding_ms: 180,
+  normalize_lufs: true,
+  target_lufs: -14.0,
+};
+
+const PREFS_KEY = "reshort_ui_prefs_v1";
+
+function loadSavedPrefs() {
+  try {
+    const raw = localStorage.getItem(PREFS_KEY);
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    return {};
+  }
+}
 
 const DEFAULT_FLOATING_LAYOUT: FloatingCamLayout = {
   gameplay_height_ratio: 0.65,
@@ -191,14 +216,19 @@ const PROVIDER_PRESETS: Array<{
 ];
 
 export default function App() {
+  const savedPrefs = useMemo(() => loadSavedPrefs(), []);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("framing");
   const [settingsTab, setSettingsTab] = useState<"providers" | "local">("providers");
   const [vodPath, setVodPath] = useState("");
   const [chatPath, setChatPath] = useState("");
-  const [language, setLanguage] = useState("es");
-  const [outputDir, setOutputDir] = useState("exports");
+  const [language, setLanguage] = useState<string>(savedPrefs.language ?? "es");
+  const [outputDir, setOutputDir] = useState<string>(savedPrefs.outputDir ?? "exports");
+  const [micStreamOverride, setMicStreamOverride] = useState<number | null>(null);
   const [tools, setTools] = useState<ToolPaths>(DEFAULT_TOOLS);
   const [showSettings, setShowSettings] = useState(false);
+
+  const [longPlan, setLongPlan] = useState<LongVideoPlan | null>(null);
+  const [longSettings, setLongSettings] = useState<LongVideoSettings>(DEFAULT_LONG_SETTINGS);
 
   const [providers, setProviders] = useState<AiProviderPublic[]>([LOCAL_PROVIDER_FALLBACK]);
   const [rememberedProviderId, setRememberedProviderId] = useState<string | null>(null);
@@ -246,13 +276,19 @@ export default function App() {
   const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
   const [previewVideoUrl, setPreviewVideoUrl] = useState<string | null>(null);
 
-  const [template, setTemplate] = useState<ExportTemplate>("capcut_floating_cam");
-  const [floatingLayout, setFloatingLayout] = useState<FloatingCamLayout>(
-    DEFAULT_FLOATING_LAYOUT
+  const [template, setTemplate] = useState<ExportTemplate>(
+    savedPrefs.template ?? "capcut_floating_cam"
   );
-  const [encoder, setEncoder] = useState<VideoEncoder>("h264_amf");
-  const [burnSubtitles, setBurnSubtitles] = useState(true);
-  const [subtitlePreset, setSubtitlePreset] = useState<SubtitleStylePreset>("hormozi_pop");
+  const [floatingLayout, setFloatingLayout] = useState<FloatingCamLayout>(
+    savedPrefs.floatingLayout ?? DEFAULT_FLOATING_LAYOUT
+  );
+  const [encoder, setEncoder] = useState<VideoEncoder>(savedPrefs.encoder ?? "h264_amf");
+  const [burnSubtitles, setBurnSubtitles] = useState<boolean>(
+    savedPrefs.burnSubtitles ?? true
+  );
+  const [subtitlePreset, setSubtitlePreset] = useState<SubtitleStylePreset>(
+    savedPrefs.subtitlePreset ?? "hormozi_pop"
+  );
   const [emphasisWords, setEmphasisWords] = useState<string[]>([
     "NO",
     "CLUTCH",
@@ -261,7 +297,30 @@ export default function App() {
   ]);
   const [aiSubReason, setAiSubReason] = useState<string | null>(null);
   const [aiSubBusy, setAiSubBusy] = useState(false);
-  const [facecam, setFacecam] = useState<FacecamRegion>(DEFAULT_FACECAM);
+  const [facecam, setFacecam] = useState<FacecamRegion>(
+    savedPrefs.facecam ?? DEFAULT_FACECAM
+  );
+
+  // Persist user preferences automatically
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        PREFS_KEY,
+        JSON.stringify({
+          language,
+          outputDir,
+          template,
+          floatingLayout,
+          encoder,
+          burnSubtitles,
+          subtitlePreset,
+          facecam,
+        })
+      );
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [language, outputDir, template, floatingLayout, encoder, burnSubtitles, subtitlePreset, facecam]);
 
   const [busy, setBusy] = useState(false);
   const [exporting, setExporting] = useState(false);
@@ -407,6 +466,8 @@ export default function App() {
     setSegments(summary.segments);
     setClips(summary.clips);
     setUsageReport(summary.usage ?? null);
+    setLongPlan(summary.long_video_plan ?? null);
+    setMicStreamOverride(summary.metadata.mic_stream_index);
     setActiveClipId(summary.clips[0]?.candidate.id ?? null);
     const nextSel: Record<string, boolean> = {};
     for (const c of summary.clips) nextSel[c.candidate.id] = true;
@@ -508,7 +569,7 @@ export default function App() {
         req: {
           vod_path: vodPath,
           chat_or_markers_path: chatPath.trim() ? chatPath : null,
-          mic_stream_override: null,
+          mic_stream_override: micStreamOverride,
           language,
           force_rerun: forceRerun,
           selected_provider_id: providerId,
@@ -702,6 +763,128 @@ export default function App() {
     }
   };
 
+  const runPlanLongVideo = async (providerId: string) => {
+    if (!isTauriEnv() || !metadata || segments.length === 0) return;
+    setBusy(true);
+    setErrorMsg(null);
+    setShowLogs(true);
+    try {
+      const res = await invoke<{ plan: LongVideoPlan; usage?: TokenUsageReport | null }>(
+        "plan_long_video",
+        {
+          req: {
+            vod_path: metadata.source_path,
+            vod_hash: metadata.hash,
+            vod_duration_sec: metadata.duration_sec,
+            segments,
+            settings: longSettings,
+            selected_provider_id: providerId,
+            tools,
+          },
+        }
+      );
+      setLongPlan(res.plan);
+      if (res.usage) setUsageReport(res.usage);
+      setActiveTab("long");
+    } catch (err) {
+      setErrorMsg(`Error planificando vídeo largo: ${String(err)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePlanLongVideo = () => {
+    if (!isTauriEnv() || !metadata || segments.length === 0) return;
+    if (rememberedProviderId) {
+      void runPlanLongVideo(rememberedProviderId);
+    } else {
+      setPickerState({ mode: "long_video" });
+    }
+  };
+
+  const handleUpdateLongChapters = async (chapters: ResolvedLongChapter[]) => {
+    if (!isTauriEnv() || !metadata || !longPlan) return;
+    try {
+      const updated = await invoke<LongVideoPlan>("recompile_long_video_plan", {
+        vodPath: metadata.source_path,
+        vodHash: metadata.hash,
+        videoTitle: longPlan.video_title,
+        videoDescription: longPlan.video_description,
+        chapters,
+        settings: longSettings,
+      });
+      setLongPlan(updated);
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  };
+
+  const handleChangeLongSettings = async (next: LongVideoSettings) => {
+    setLongSettings(next);
+    if (!isTauriEnv() || !metadata || !longPlan) return;
+    try {
+      const updated = await invoke<LongVideoPlan>("recompile_long_video_plan", {
+        vodPath: metadata.source_path,
+        vodHash: metadata.hash,
+        videoTitle: longPlan.video_title,
+        videoDescription: longPlan.video_description,
+        chapters: longPlan.chapters,
+        settings: next,
+      });
+      setLongPlan(updated);
+    } catch {
+      // keep local settings update
+    }
+  };
+
+  const handleExportLongMp4 = async () => {
+    if (!isTauriEnv() || !metadata || !longPlan) return;
+    setBusy(true);
+    setErrorMsg(null);
+    setShowLogs(true);
+    try {
+      await invoke("export_long_video", {
+        req: {
+          vod_path: metadata.source_path,
+          vod_hash: metadata.hash,
+          plan: longPlan,
+          output_dir: outputDir,
+          encoder,
+          normalize_lufs: longSettings.normalize_lufs,
+          audio_stream_index: metadata.game_stream_index ?? metadata.mic_stream_index,
+          ffmpeg_bin: tools.ffmpeg_bin,
+        },
+      });
+    } catch (err) {
+      setErrorMsg(`Error renderizando vídeo largo: ${String(err)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleExportLongEdl = async () => {
+    if (!isTauriEnv() || !metadata || !longPlan) return;
+    try {
+      const path = await invoke<string>("export_long_video_edl", {
+        vodPath: metadata.source_path,
+        plan: longPlan,
+        outputDir,
+        fps: metadata.fps || 60,
+      });
+      setLogs((prev) => [
+        ...prev.slice(-149),
+        {
+          time: new Date().toLocaleTimeString("es-ES", { hour12: false }),
+          stage: "edl",
+          message: `Timeline .EDL exportado: ${path}`,
+        },
+      ]);
+      setShowLogs(true);
+    } catch (err) {
+      setErrorMsg(`Error exportando .EDL: ${String(err)}`);
+    }
+  };
+
   const handleExportSelected = () => {
     const toExport = clips.filter((c) => selectedIds[c.candidate.id]);
     if (toExport.length === 0) {
@@ -828,6 +1011,18 @@ export default function App() {
             <Subtitles className="h-3.5 w-3.5" />
             3. Subtítulos y Exportar
           </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab("long")}
+            className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-all ${
+              activeTab === "long"
+                ? "bg-white text-zinc-950 shadow-sm"
+                : "text-white/65 hover:text-white"
+            }`}
+          >
+            <Film className="h-3.5 w-3.5" />
+            4. Largo (10–20m)
+          </button>
         </nav>
 
         <div className="flex items-center gap-2">
@@ -899,7 +1094,21 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {metadata && metadata.audio_tracks.length > 1 && (
+                  <select
+                    value={micStreamOverride ?? metadata.mic_stream_index ?? ""}
+                    onChange={(e) => setMicStreamOverride(Number(e.target.value))}
+                    title="Pista de micrófono para Whisper"
+                    className="rounded-full border border-white/12 bg-black/35 px-3 py-2 text-xs text-white/85 focus:outline-none"
+                  >
+                    {metadata.audio_tracks.map((t) => (
+                      <option key={t.stream_index} value={t.stream_index} className="bg-zinc-900">
+                        Pista {t.audio_index + 1}: {t.title || `Stream 0:${t.stream_index}`}
+                      </option>
+                    ))}
+                  </select>
+                )}
                 <select
                   value={language}
                   onChange={(e) => setLanguage(e.target.value)}
@@ -1397,6 +1606,28 @@ export default function App() {
               </div>
             </div>
           )}
+          {/* TAB 4: Long Video Mode (10–20 min YouTube Rough Cut + Silence Jump-Cuts + EDL) */}
+          {activeTab === "long" && (
+            <div className="space-y-3.5">
+              {usageReport && <TokenUsageCard usage={usageReport} />}
+              <LongVideoStudio
+                plan={longPlan}
+                settings={longSettings}
+                encoder={encoder}
+                busy={busy}
+                canPlan={Boolean(metadata && segments.length > 0)}
+                outputDir={outputDir}
+                onChangeSettings={handleChangeLongSettings}
+                onChangeEncoder={setEncoder}
+                onChangeOutputDir={setOutputDir}
+                onPickOutputFolder={pickOutputFolder}
+                onPlanWithAi={handlePlanLongVideo}
+                onUpdateChapters={handleUpdateLongChapters}
+                onExportMp4={handleExportLongMp4}
+                onExportEdl={handleExportLongEdl}
+              />
+            </div>
+          )}
         </section>
 
         {/* Right Sticky 9:16 Vertical Short Stage */}
@@ -1484,6 +1715,8 @@ export default function App() {
               void runAnalysis(providerId, false);
             } else if (current.mode === "subtitles") {
               void runEnhanceSubtitlesAi(providerId);
+            } else if (current.mode === "long_video") {
+              void runPlanLongVideo(providerId);
             } else {
               void runExport(
                 current.clipList ?? clips.filter((c) => selectedIds[c.candidate.id]),

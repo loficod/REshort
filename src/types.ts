@@ -188,6 +188,69 @@ export interface AnalyzeVodResult {
   usage: TokenUsageReport;
 }
 
+export type ChapterRole = "intro_hook" | "main_act" | "highlight" | "outro";
+
+export interface ResolvedLongChapter {
+  id: string;
+  title: string;
+  summary: string;
+  role: ChapterRole;
+  start_seg_id: number;
+  end_seg_id: number;
+  start_ms: number;
+  end_ms: number;
+  enabled: boolean;
+}
+
+export interface LongVideoSettings {
+  min_duration_ms: number;
+  max_duration_ms: number;
+  trim_silences: boolean;
+  min_silence_ms: number;
+  silence_padding_ms: number;
+  normalize_lufs: boolean;
+  target_lufs: number;
+}
+
+export interface TimelineItem {
+  id: string;
+  source_path: string;
+  source_in_ms: number;
+  source_out_ms: number;
+  timeline_start_ms: number;
+  fade_in_ms: number;
+  fade_out_ms: number;
+}
+
+export interface TimelineTrack {
+  id: string;
+  kind: string;
+  gain_db: number;
+  muted: boolean;
+  items: TimelineItem[];
+}
+
+export interface TimelineProject {
+  id: string;
+  name: string;
+  target_fps: number;
+  width: number;
+  height: number;
+  target_lufs: number;
+  tracks: TimelineTrack[];
+}
+
+export interface LongVideoPlan {
+  video_title: string;
+  video_description: string;
+  chapters: ResolvedLongChapter[];
+  raw_duration_ms: number;
+  edited_duration_ms: number;
+  silences_removed_ms: number;
+  cuts_count: number;
+  timeline: TimelineProject;
+}
+
 export interface CachedVodSummary {
   hash: string;
   metadata: VodMetadata;
@@ -195,6 +258,7 @@ export interface CachedVodSummary {
   clips: ResolvedClip[];
   segments: TranscriptSegment[];
   usage: TokenUsageReport | null;
+  long_video_plan: LongVideoPlan | null;
 }
 
 export interface ChannelProfile {
