@@ -1,11 +1,19 @@
+use crate::ai_provider::{
+    default_local_provider, default_providers_config_path, delete_provider, find_provider,
+    load_ai_providers, load_usage_report, save_usage_report, test_external_provider,
+    upsert_provider, LOCAL_PROVIDER_ID,
+};
 use crate::editor::{export_clip, FfmpegProgress};
 use crate::hash::cache_dir_for_hash;
 use crate::ingest::{extract_wav_16k_mono, probe_vod};
 use crate::jobs::{JobManager, JobState, JobStatusEvent};
-use crate::models::{ExportConfig, ResolvedClip, SignalsReport, TranscriptSegment, VodMetadata};
+use crate::models::{
+    AiProviderConfig, AiProviderKind, AiProviderPublic, ExportConfig, ProviderTestResult,
+    ResolvedClip, SignalsReport, TokenUsageReport, TranscriptSegment, VodMetadata,
+};
 use crate::preview::{extract_vod_frame, remux_preview_segment, PreviewServer};
 use crate::ranker::{
-    enhance_subtitles_with_ai, load_clips_cache, rank_clips_with_cache_streaming,
+    enhance_subtitles_with_provider, load_clips_cache, rank_clips_with_provider_streaming,
     LlamaServerConfig, MapReduceConfig, SubtitleEnhancementResponse,
 };
 use crate::signals::{build_signals_report, SignalsConfig};
@@ -25,6 +33,7 @@ pub struct AppState {
     pub preview_server: PreviewServer,
     pub data_root: PathBuf,
     pub profiles_root: PathBuf,
+    pub providers_config_path: PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,6 +68,8 @@ pub struct AnalyzeVodRequest {
     pub mic_stream_override: Option<usize>,
     pub language: String,
     pub force_rerun: bool,
+    #[serde(default)]
+    pub selected_provider_id: Option<String>,
     pub tools: ToolPaths,
 }
 
@@ -70,6 +81,7 @@ pub struct AnalyzeVodResult {
     pub segments: Vec<TranscriptSegment>,
     pub clips: Vec<ResolvedClip>,
     pub cache_dir: PathBuf,
+    pub usage: TokenUsageReport,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,12 +99,21 @@ pub struct ExportClipsRequest {
     pub whisper_model: Option<PathBuf>,
     #[serde(default)]
     pub language: Option<String>,
+    #[serde(default)]
+    pub selected_provider_id: Option<String>,
+    #[serde(default)]
+    pub apply_ai_subtitle_polish: bool,
+    #[serde(default)]
+    pub llama_server_bin: Option<PathBuf>,
+    #[serde(default)]
+    pub llama_model: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportClipsResult {
     pub job_id: String,
     pub exported_files: Vec<PathBuf>,
+    pub usage: Option<TokenUsageReport>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +123,7 @@ pub struct CachedVodSummary {
     pub clip_count: usize,
     pub clips: Vec<ResolvedClip>,
     pub segments: Vec<TranscriptSegment>,
+    pub usage: Option<TokenUsageReport>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,17 +174,19 @@ fn emit_log(app: &AppHandle, stage: &str, message: impl Into<String>) {
     );
 }
 
-fn validate_required_paths(tools: &ToolPaths) -> Result<(), String> {
-    let checks = [
+fn validate_required_paths(tools: &ToolPaths, needs_local_llm: bool) -> Result<(), String> {
+    let mut checks: Vec<(&str, &PathBuf)> = vec![
         ("Binario whisper-cli", &tools.whisper_bin),
         ("Modelo Whisper GGML", &tools.whisper_model),
-        ("Binario llama-server", &tools.llama_server_bin),
-        ("Modelo LLM GGUF", &tools.llama_model),
     ];
+    if needs_local_llm {
+        checks.push(("Binario llama-server", &tools.llama_server_bin));
+        checks.push(("Modelo LLM GGUF", &tools.llama_model));
+    }
     for (label, path) in checks {
         if !path.exists() {
             return Err(format!(
-                "No se encontró {label} en `{}`. Verifica la ruta en 'Sidecars y Modelos'.",
+                "No se encontró {label} en `{}`. Verifica la ruta en 'Motores Locales'.",
                 path.display()
             ));
         }
@@ -191,13 +215,29 @@ pub async fn analyze_vod(
     state: State<'_, AppState>,
     req: AnalyzeVodRequest,
 ) -> Result<AnalyzeVodResult, String> {
-    validate_required_paths(&req.tools)?;
+    let provider_id = req
+        .selected_provider_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(LOCAL_PROVIDER_ID);
+    let provider = find_provider(&state.providers_config_path, provider_id)
+        .map_err(|e| e.to_string())?;
+    validate_required_paths(&req.tools, provider.kind == AiProviderKind::LocalVulkan)?;
 
     let (job_id, cancel_rx) = state.jobs.create_job().await;
     let _gpu_permit = state.jobs.acquire_gpu_slot().await;
     state.jobs.set_state(job_id, JobState::Running).await;
 
-    emit_log(&app, "ingest", format!("Iniciando análisis de {}", req.vod_path.display()));
+    emit_log(
+        &app,
+        "ingest",
+        format!(
+            "Iniciando análisis de {} · proveedor IA: {} ({})",
+            req.vod_path.display(),
+            provider.name,
+            provider.model
+        ),
+    );
     emit_job_status(
         &app,
         job_id,
@@ -378,22 +418,24 @@ pub async fn analyze_vod(
         return Err("Trabajo cancelado por el usuario".to_string());
     }
 
-    // Stage 3: Map-Reduce Viral Selection via llama-server (Vulkan), streaming 68% -> 99%.
+    // Stage 3: Map-Reduce Viral Selection via chosen AI provider (Local Vulkan or external API), 68% -> 99%.
     emit_job_status(
         &app,
         job_id,
         JobState::Running,
         "rank",
         68.0,
-        "Arrancando llama-server (Vulkan0 · RX 9060 XT)...",
+        format!("Seleccionando clips (30–90 s) con {}...", provider.name),
     );
 
     let llama_cfg = LlamaServerConfig::new(req.tools.llama_server_bin, req.tools.llama_model);
     let vod_duration_ms = (metadata.duration_sec.max(0.0) * 1000.0).round() as u64;
     let app_for_rank = app.clone();
-    let clips = rank_clips_with_cache_streaming(
+    let (clips, usage) = rank_clips_with_provider_streaming(
+        &provider,
         &llama_cfg,
         &MapReduceConfig::default(),
+        &metadata.hash,
         &segments,
         &signals.peaks,
         &signals.silences,
@@ -417,15 +459,30 @@ pub async fn analyze_vod(
     .await
     .map_err(|e| e.to_string())?;
 
+    let _ = app.emit("token-usage-updated", usage.clone());
     state.jobs.set_state(job_id, JobState::Completed).await;
-    emit_log(&app, "done", format!("Pipeline finalizado: {} clips virales detectados.", clips.len()));
+    emit_log(
+        &app,
+        "done",
+        format!(
+            "Pipeline finalizado: {} clips (30–90 s) · {} tokens consumidos ({} in / {} out).",
+            clips.len(),
+            usage.total.total_tokens,
+            usage.total.input_tokens,
+            usage.total.output_tokens
+        ),
+    );
     emit_job_status(
         &app,
         job_id,
         JobState::Completed,
         "done",
         100.0,
-        format!("Análisis completado: {} clips virales detectados.", clips.len()),
+        format!(
+            "Análisis completado: {} clips (30–90 s) · {} tokens.",
+            clips.len(),
+            usage.total.total_tokens
+        ),
     );
 
     Ok(AnalyzeVodResult {
@@ -435,6 +492,7 @@ pub async fn analyze_vod(
         segments,
         clips,
         cache_dir,
+        usage,
     })
 }
 
@@ -452,9 +510,22 @@ pub async fn export_clips(
     let defaults = ToolPaths::default();
     let whisper_bin = req.whisper_bin.unwrap_or(defaults.whisper_bin);
     let whisper_model = req.whisper_model.unwrap_or(defaults.whisper_model);
+    let llama_server_bin = req.llama_server_bin.unwrap_or(defaults.llama_server_bin);
+    let llama_model = req.llama_model.unwrap_or(defaults.llama_model);
     let language = req.language.unwrap_or_else(|| "es".to_string());
     let cache_dir = cache_dir_for_hash(&state.data_root, &req.vod_hash);
     let subs_dir = cache_dir.join("subtitles");
+    let mut usage_opt = load_usage_report(&cache_dir);
+    let chosen_provider = if req.apply_ai_subtitle_polish && req.config.burn_subtitles {
+        let pid = req
+            .selected_provider_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(LOCAL_PROVIDER_ID);
+        Some(find_provider(&state.providers_config_path, pid).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
     let mut exported_files = Vec::new();
     let total = req.clips.len().max(1);
 
@@ -551,7 +622,64 @@ pub async fn export_clips(
             };
 
             if let Some(aligned_segs) = dtw_aligned {
-                write_ass_file(&p, &aligned_segs, 0, clip_dur_ms, &sub_cfg, None)
+                let mut final_segs = aligned_segs;
+                let mut final_cfg = sub_cfg.clone();
+
+                // Optional AI subtitle polish pass using the user's selected provider (Local or External API).
+                if let Some(ref ai_prov) = chosen_provider {
+                    emit_log(
+                        &app,
+                        "subtitles-ai",
+                        format!(
+                            "Puliendo subtítulos de {} con {} ({})...",
+                            clip.candidate.id, ai_prov.name, ai_prov.model
+                        ),
+                    );
+                    let llama_cfg =
+                        LlamaServerConfig::new(llama_server_bin.clone(), llama_model.clone());
+                    match enhance_subtitles_with_provider(ai_prov, &llama_cfg, &final_segs).await {
+                        Ok((enhanced, step_usage)) => {
+                            let report = usage_opt.get_or_insert_with(|| {
+                                TokenUsageReport::new(req.vod_hash.clone(), ai_prov)
+                            });
+                            report.record_stage("subtitles_ai", step_usage, ai_prov, true);
+                            let _ = save_usage_report(&cache_dir, report);
+                            let _ = app.emit("token-usage-updated", report.clone());
+
+                            if !enhanced.emphasis_words.is_empty() {
+                                let mut merged = final_cfg.emphasis_words.clone();
+                                for w in enhanced.emphasis_words {
+                                    if !merged.iter().any(|m| m.eq_ignore_ascii_case(&w)) {
+                                        merged.push(w);
+                                    }
+                                }
+                                final_cfg = final_cfg.with_emphasis_words(merged);
+                            }
+                            if !enhanced.corrected_segments.is_empty() {
+                                let patch_map: std::collections::HashMap<u32, String> = enhanced
+                                    .corrected_segments
+                                    .into_iter()
+                                    .map(|patch| (patch.id, patch.text))
+                                    .collect();
+                                for seg in &mut final_segs {
+                                    if let Some(new_text) = patch_map.get(&seg.id) {
+                                        seg.text = new_text.clone();
+                                        seg.words.clear();
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            emit_log(
+                                &app,
+                                "subtitles-ai",
+                                format!("Aviso pulido IA ({err}); usando texto DTW original."),
+                            );
+                        }
+                    }
+                }
+
+                write_ass_file(&p, &final_segs, 0, clip_dur_ms, &final_cfg, None)
                     .map_err(|e| e.to_string())?;
             } else {
                 write_ass_file(
@@ -641,6 +769,7 @@ pub async fn export_clips(
     Ok(ExportClipsResult {
         job_id: job_id.to_string(),
         exported_files,
+        usage: usage_opt,
     })
 }
 
@@ -676,6 +805,7 @@ pub async fn get_cache(state: State<'_, AppState>) -> Result<Vec<CachedVodSummar
 
         let clips = load_clips_cache(&dir.join("clips.json")).unwrap_or_default();
         let segments = load_transcript_cache(&dir.join("transcript.json")).unwrap_or_default();
+        let usage = load_usage_report(&dir);
 
         results.push(CachedVodSummary {
             hash: metadata.hash.clone(),
@@ -683,6 +813,7 @@ pub async fn get_cache(state: State<'_, AppState>) -> Result<Vec<CachedVodSummar
             metadata,
             clips,
             segments,
+            usage,
         });
     }
 
@@ -765,17 +896,29 @@ pub struct EnhanceSubtitlesRequest {
     pub segments: Vec<TranscriptSegment>,
     pub clip_start_ms: u64,
     pub clip_end_ms: u64,
+    #[serde(default)]
+    pub vod_hash: Option<String>,
+    #[serde(default)]
+    pub selected_provider_id: Option<String>,
     pub tools: ToolPaths,
 }
 
-/// Uses local Qwen3-14B (Vulkan0) to polish clip captions, pick viral emphasis words,
-/// and recommend the best visual subtitle style preset.
+/// Uses either local Qwen3-14B (Vulkan0) or any configured external API to polish clip captions,
+/// pick viral emphasis words, recommend the best subtitle style preset, and record token usage.
 #[tauri::command]
 pub async fn enhance_clip_subtitles(
     app: AppHandle,
     state: State<'_, AppState>,
     req: EnhanceSubtitlesRequest,
 ) -> Result<SubtitleEnhancementResponse, String> {
+    let provider_id = req
+        .selected_provider_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(LOCAL_PROVIDER_ID);
+    let provider = find_provider(&state.providers_config_path, provider_id)
+        .map_err(|e| e.to_string())?;
+
     let _gpu_permit = state.jobs.acquire_gpu_slot().await;
     let clip_segs: Vec<TranscriptSegment> = req
         .segments
@@ -787,27 +930,104 @@ pub async fn enhance_clip_subtitles(
         &app,
         "subtitles-ai",
         format!(
-            "Puliendo {} segmentos y detectando palabras clave vistosas con Qwen3-14B (Vulkan0)...",
-            clip_segs.len()
+            "Puliendo {} segmentos con {} ({})...",
+            clip_segs.len(),
+            provider.name,
+            provider.model
         ),
     );
 
     let llama_cfg = LlamaServerConfig::new(req.tools.llama_server_bin, req.tools.llama_model);
-    let enhanced = enhance_subtitles_with_ai(&llama_cfg, &clip_segs)
-        .await
-        .map_err(|e| e.to_string())?;
+    let (enhanced, step_usage) =
+        enhance_subtitles_with_provider(&provider, &llama_cfg, &clip_segs)
+            .await
+            .map_err(|e| e.to_string())?;
+
+    if let Some(hash) = req.vod_hash.as_deref().filter(|h| !h.trim().is_empty()) {
+        let cache_dir = cache_dir_for_hash(&state.data_root, hash);
+        let mut report = load_usage_report(&cache_dir)
+            .unwrap_or_else(|| TokenUsageReport::new(hash.to_string(), &provider));
+        report.record_stage("subtitles_ai", step_usage, &provider, true);
+        let _ = save_usage_report(&cache_dir, &report);
+        let _ = app.emit("token-usage-updated", report);
+    }
 
     emit_log(
         &app,
         "subtitles-ai",
         format!(
-            "IA Subtítulos lista: {} palabras destacadas · estilo sugerido {:?}.",
+            "IA Subtítulos lista [{}]: {} palabras destacadas · {} tokens.",
+            provider.name,
             enhanced.emphasis_words.len(),
-            enhanced.recommended_preset
+            step_usage.total_tokens
         ),
     );
 
     Ok(enhanced)
+}
+
+#[tauri::command]
+pub async fn list_ai_providers(
+    state: State<'_, AppState>,
+) -> Result<Vec<AiProviderPublic>, String> {
+    let list = load_ai_providers(&state.providers_config_path).map_err(|e| e.to_string())?;
+    Ok(list.iter().map(AiProviderPublic::from).collect())
+}
+
+#[tauri::command]
+pub async fn save_ai_provider(
+    state: State<'_, AppState>,
+    provider: AiProviderConfig,
+) -> Result<AiProviderPublic, String> {
+    let saved = upsert_provider(&state.providers_config_path, provider).map_err(|e| e.to_string())?;
+    Ok(AiProviderPublic::from(&saved))
+}
+
+#[tauri::command]
+pub async fn delete_ai_provider(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<bool, String> {
+    delete_provider(&state.providers_config_path, &id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn test_ai_provider(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<ProviderTestResult, String> {
+    let provider = find_provider(&state.providers_config_path, &id).map_err(|e| e.to_string())?;
+    if provider.kind == AiProviderKind::LocalVulkan {
+        let local_default = default_local_provider();
+        let llama_bin = ToolPaths::default().llama_server_bin;
+        if llama_bin.exists() {
+            return Ok(ProviderTestResult {
+                ok: true,
+                latency_ms: 0,
+                message: format!(
+                    "Motor local listo: {} ({})",
+                    local_default.name, local_default.model
+                ),
+                usage: None,
+            });
+        }
+        return Ok(ProviderTestResult {
+            ok: false,
+            latency_ms: 0,
+            message: format!("No se encontró llama-server en `{}`.", llama_bin.display()),
+            usage: None,
+        });
+    }
+    Ok(test_external_provider(&provider).await)
+}
+
+#[tauri::command]
+pub async fn get_vod_usage(
+    state: State<'_, AppState>,
+    vod_hash: String,
+) -> Result<Option<TokenUsageReport>, String> {
+    let cache_dir = cache_dir_for_hash(&state.data_root, &vod_hash);
+    Ok(load_usage_report(&cache_dir))
 }
 
 #[tauri::command]
@@ -896,8 +1116,12 @@ pub async fn pick_folder_dialog(title: String) -> Option<PathBuf> {
         .flatten()
 }
 
-/// Resolves default workspace root directories (`./data`, `./profiles`).
-pub fn resolve_app_dirs() -> (PathBuf, PathBuf) {
+/// Resolves default workspace root directories (`./data`, `./profiles`, `%APPDATA%/REshort/providers.json`).
+pub fn resolve_app_dirs() -> (PathBuf, PathBuf, PathBuf) {
     let base = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
-    (base.join("data"), base.join("profiles"))
+    (
+        base.join("data"),
+        base.join("profiles"),
+        default_providers_config_path(),
+    )
 }

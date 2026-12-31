@@ -17,7 +17,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 blake3 = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "sync", "fs", "io-util", "time", "net"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "charset"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "charset", "rustls-tls"] }
 thiserror = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 rfd = "0.15"

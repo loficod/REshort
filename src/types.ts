@@ -1,3 +1,70 @@
+export const MIN_REEL_MS = 30_000;
+export const MAX_REEL_MS = 90_000;
+
+export type AiProviderKind = "local_vulkan" | "gemini" | "open_ai_compatible";
+
+export interface AiProviderPublic {
+  id: string;
+  name: string;
+  kind: AiProviderKind;
+  base_url: string;
+  model: string;
+  has_api_key: boolean;
+  api_key_preview: string | null;
+  input_cost_per_million: number | null;
+  output_cost_per_million: number | null;
+}
+
+export interface AiProviderSavePayload {
+  id: string;
+  name: string;
+  kind: AiProviderKind;
+  base_url: string;
+  model: string;
+  api_key?: string | null;
+  input_cost_per_million?: number | null;
+  output_cost_per_million?: number | null;
+}
+
+export interface TokenUsage {
+  input_tokens: number;
+  output_tokens: number;
+  thought_tokens: number;
+  cached_tokens: number;
+  total_tokens: number;
+}
+
+export interface StageTokenUsage {
+  stage: string;
+  calls: number;
+  usage: TokenUsage;
+}
+
+export interface TokenUsageReport {
+  vod_hash: string;
+  provider_id: string;
+  provider_name: string;
+  provider_kind: AiProviderKind;
+  model: string;
+  analyze_calls: number;
+  subtitle_ai_calls: number;
+  total: TokenUsage;
+  by_stage: StageTokenUsage[];
+  estimated_cost_usd: number | null;
+  updated_at_epoch_secs: number;
+}
+
+export interface ProviderTestResult {
+  ok: boolean;
+  latency_ms: number;
+  message: string;
+  usage: TokenUsage | null;
+}
+
+export function formatTokenCount(n: number): string {
+  return new Intl.NumberFormat("es-ES").format(Math.max(0, Math.round(n)));
+}
+
 export type AspectRatio = "9:16" | "16:9";
 export type VideoEncoder = "h264_amf" | "hevc_amf" | "av1_amf";
 export type ExportTemplate =
@@ -118,6 +185,7 @@ export interface AnalyzeVodResult {
   segments: TranscriptSegment[];
   clips: ResolvedClip[];
   cache_dir: string;
+  usage: TokenUsageReport;
 }
 
 export interface CachedVodSummary {
@@ -126,6 +194,7 @@ export interface CachedVodSummary {
   clip_count: number;
   clips: ResolvedClip[];
   segments: TranscriptSegment[];
+  usage: TokenUsageReport | null;
 }
 
 export interface ChannelProfile {

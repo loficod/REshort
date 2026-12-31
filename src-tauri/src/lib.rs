@@ -1,3 +1,4 @@
+pub mod ai_provider;
 pub mod commands;
 pub mod editor;
 pub mod hash;
@@ -20,13 +21,14 @@ use preview::PreviewServer;
 pub fn run() {
     let preview_server = tauri::async_runtime::block_on(PreviewServer::start())
         .expect("failed to start local HTTP Range preview server");
-    let (data_root, profiles_root) = resolve_app_dirs();
+    let (data_root, profiles_root, providers_config_path) = resolve_app_dirs();
 
     let state = AppState {
         jobs: JobManager::new(),
         preview_server,
         data_root,
         profiles_root,
+        providers_config_path,
     };
 
     tauri::Builder::default()
@@ -39,6 +41,11 @@ pub fn run() {
             commands::inspect_vod,
             commands::extract_preview_frame,
             commands::enhance_clip_subtitles,
+            commands::list_ai_providers,
+            commands::save_ai_provider,
+            commands::delete_ai_provider,
+            commands::test_ai_provider,
+            commands::get_vod_usage,
             commands::prepare_preview,
             commands::list_profiles,
             commands::save_profile,

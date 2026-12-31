@@ -1,0 +1,13 @@
+{
+  "name": "frontside",
+  "template": "split_facecam",
+  "facecam_region": {
+    "x": 0.023,
+    "y": 0.046,
+    "width": 0.189,
+    "height": 0.253
+  },
+  "burn_subtitles": true,
+  "padding_start_ms": 300,
+  "padding_end_ms": 300
+}

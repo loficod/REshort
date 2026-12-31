@@ -4,25 +4,33 @@ import {
   Camera,
   CheckCircle2,
   Circle,
+  Cloud,
   Cpu,
   Download,
   Film,
   FolderOpen,
   History,
   LayoutPanelTop,
+  Plus,
   Settings2,
   Sparkles,
   Subtitles,
+  Trash2,
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { ClipCard } from "./components/ClipCard";
 import { ProfileEditor } from "./components/ProfileEditor";
 import { ProgressBar } from "./components/ProgressBar";
+import { PickerMode, ProviderPickerModal } from "./components/ProviderPickerModal";
 import { ShortPreviewStage } from "./components/ShortPreviewStage";
 import { SubtitleStudio } from "./components/SubtitleStudio";
 import { Timeline } from "./components/Timeline";
+import { TokenUsageCard } from "./components/TokenUsageCard";
 import {
+  AiProviderKind,
+  AiProviderPublic,
+  AiProviderSavePayload,
   AnalyzeVodResult,
   CachedVodSummary,
   ChannelProfile,
@@ -37,9 +45,11 @@ import {
   InspectVodResult,
   JobStatusEvent,
   PipelineLogEvent,
+  ProviderTestResult,
   ResolvedClip,
   SubtitleEnhancementResponse,
   SubtitleStylePreset,
+  TokenUsageReport,
   ToolPaths,
   TranscriptSegment,
   VideoEncoder,
@@ -112,14 +122,115 @@ const LAYOUT_OPTIONS: Array<{
   },
 ];
 
+const LOCAL_PROVIDER_FALLBACK: AiProviderPublic = {
+  id: "local",
+  name: "IA Local (RX 9060 XT · Vulkan)",
+  kind: "local_vulkan",
+  base_url: "http://127.0.0.1:8088",
+  model: "Qwen3-14B-Q4_K_M",
+  has_api_key: false,
+  api_key_preview: null,
+  input_cost_per_million: 0,
+  output_cost_per_million: 0,
+};
+
+const PROVIDER_PRESETS: Array<{
+  label: string;
+  kind: AiProviderKind;
+  name: string;
+  base_url: string;
+  model: string;
+  inCost: string;
+  outCost: string;
+}> = [
+  {
+    label: "Gemini",
+    kind: "gemini",
+    name: "Google Gemini",
+    base_url: "https://generativelanguage.googleapis.com",
+    model: "gemini-3.8-flash",
+    inCost: "",
+    outCost: "",
+  },
+  {
+    label: "OpenRouter",
+    kind: "open_ai_compatible",
+    name: "OpenRouter",
+    base_url: "https://openrouter.ai/api/v1",
+    model: "google/gemini-2.5-flash",
+    inCost: "",
+    outCost: "",
+  },
+  {
+    label: "Groq",
+    kind: "open_ai_compatible",
+    name: "Groq",
+    base_url: "https://api.groq.com/openai/v1",
+    model: "llama-3.3-70b-versatile",
+    inCost: "",
+    outCost: "",
+  },
+  {
+    label: "OpenAI",
+    kind: "open_ai_compatible",
+    name: "OpenAI",
+    base_url: "https://api.openai.com/v1",
+    model: "gpt-4.1-mini",
+    inCost: "",
+    outCost: "",
+  },
+  {
+    label: "Custom URL",
+    kind: "open_ai_compatible",
+    name: "Servidor Propio",
+    base_url: "http://127.0.0.1:11434/v1",
+    model: "qwen2.5:14b",
+    inCost: "0",
+    outCost: "0",
+  },
+];
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("framing");
+  const [settingsTab, setSettingsTab] = useState<"providers" | "local">("providers");
   const [vodPath, setVodPath] = useState("");
   const [chatPath, setChatPath] = useState("");
   const [language, setLanguage] = useState("es");
   const [outputDir, setOutputDir] = useState("exports");
   const [tools, setTools] = useState<ToolPaths>(DEFAULT_TOOLS);
   const [showSettings, setShowSettings] = useState(false);
+
+  const [providers, setProviders] = useState<AiProviderPublic[]>([LOCAL_PROVIDER_FALLBACK]);
+  const [rememberedProviderId, setRememberedProviderId] = useState<string | null>(null);
+  const [rememberedExportPolish, setRememberedExportPolish] = useState<boolean>(true);
+  const [pickerState, setPickerState] = useState<{
+    mode: PickerMode;
+    clipList?: ResolvedClip[];
+    clipLabel?: string;
+  } | null>(null);
+
+  const [usageReport, setUsageReport] = useState<TokenUsageReport | null>(null);
+  const [providerDraft, setProviderDraft] = useState<{
+    id: string;
+    name: string;
+    kind: AiProviderKind;
+    base_url: string;
+    model: string;
+    api_key: string;
+    inCost: string;
+    outCost: string;
+  }>({
+    id: "",
+    name: "Google Gemini",
+    kind: "gemini",
+    base_url: "https://generativelanguage.googleapis.com",
+    model: "gemini-3.8-flash",
+    api_key: "",
+    inCost: "",
+    outCost: "",
+  });
+  const [testResults, setTestResults] = useState<Record<string, ProviderTestResult>>({});
+  const [testingId, setTestingId] = useState<string | null>(null);
 
   const [metadata, setMetadata] = useState<VodMetadata | null>(null);
   const [frameUrl, setFrameUrl] = useState<string | null>(null);
@@ -168,6 +279,7 @@ export default function App() {
     let unlistenFfmpeg: (() => void) | undefined;
     let unlistenBatch: (() => void) | undefined;
     let unlistenLog: (() => void) | undefined;
+    let unlistenUsage: (() => void) | undefined;
 
     (async () => {
       unlistenJob = await listen<JobStatusEvent>("job-status", (e) => {
@@ -189,14 +301,19 @@ export default function App() {
           { time: now, stage: e.payload.stage, message: e.payload.message },
         ]);
       });
+      unlistenUsage = await listen<TokenUsageReport>("token-usage-updated", (e) => {
+        setUsageReport(e.payload);
+      });
 
       try {
-        const [cache, profs] = await Promise.all([
+        const [cache, profs, provList] = await Promise.all([
           invoke<CachedVodSummary[]>("get_cache"),
           invoke<ChannelProfile[]>("list_profiles"),
+          invoke<AiProviderPublic[]>("list_ai_providers"),
         ]);
         setCachedVods(cache);
         setProfiles(profs);
+        if (provList.length > 0) setProviders(provList);
       } catch {
         // First launch before ./data or ./profiles exist.
       }
@@ -207,6 +324,7 @@ export default function App() {
       unlistenFfmpeg?.();
       unlistenBatch?.();
       unlistenLog?.();
+      unlistenUsage?.();
     };
   }, []);
 
@@ -288,6 +406,7 @@ export default function App() {
     setMetadata(summary.metadata);
     setSegments(summary.segments);
     setClips(summary.clips);
+    setUsageReport(summary.usage ?? null);
     setActiveClipId(summary.clips[0]?.candidate.id ?? null);
     const nextSel: Record<string, boolean> = {};
     for (const c of summary.clips) nextSel[c.candidate.id] = true;
@@ -317,7 +436,58 @@ export default function App() {
     }
   };
 
-  const runAnalysis = async (forceRerun = false) => {
+  const refreshProviders = async () => {
+    if (!isTauriEnv()) return;
+    const list = await invoke<AiProviderPublic[]>("list_ai_providers");
+    if (list.length > 0) setProviders(list);
+  };
+
+  const handleSaveProvider = async () => {
+    if (!providerDraft.name.trim() || !providerDraft.model.trim()) {
+      setErrorMsg("Completa nombre y modelo del proveedor de IA.");
+      return;
+    }
+    const payload: AiProviderSavePayload = {
+      id: providerDraft.id,
+      name: providerDraft.name,
+      kind: providerDraft.kind,
+      base_url: providerDraft.base_url,
+      model: providerDraft.model,
+      api_key: providerDraft.api_key.trim() ? providerDraft.api_key.trim() : null,
+      input_cost_per_million: providerDraft.inCost.trim() ? Number(providerDraft.inCost) : null,
+      output_cost_per_million: providerDraft.outCost.trim() ? Number(providerDraft.outCost) : null,
+    };
+    if (isTauriEnv()) {
+      await invoke("save_ai_provider", { provider: payload });
+      await refreshProviders();
+    }
+    setProviderDraft({ ...providerDraft, id: "", api_key: "" });
+  };
+
+  const handleDeleteProvider = async (id: string) => {
+    if (!isTauriEnv()) return;
+    await invoke("delete_ai_provider", { id });
+    if (rememberedProviderId === id) setRememberedProviderId(null);
+    await refreshProviders();
+  };
+
+  const handleTestProvider = async (id: string) => {
+    if (!isTauriEnv()) return;
+    setTestingId(id);
+    try {
+      const res = await invoke<ProviderTestResult>("test_ai_provider", { id });
+      setTestResults((prev) => ({ ...prev, [id]: res }));
+    } catch (err) {
+      setTestResults((prev) => ({
+        ...prev,
+        [id]: { ok: false, latency_ms: 0, message: String(err), usage: null },
+      }));
+    } finally {
+      setTestingId(null);
+    }
+  };
+
+  const runAnalysis = async (providerId: string, forceRerun = false) => {
     if (!vodPath.trim()) {
       setErrorMsg("Selecciona primero tu archivo VOD (.mkv / .mp4).");
       return;
@@ -341,12 +511,14 @@ export default function App() {
           mic_stream_override: null,
           language,
           force_rerun: forceRerun,
+          selected_provider_id: providerId,
           tools,
         },
       });
       setMetadata(res.metadata);
       setSegments(res.segments);
       setClips(res.clips);
+      setUsageReport(res.usage);
       setActiveClipId(res.clips[0]?.candidate.id ?? null);
       const nextSel: Record<string, boolean> = {};
       for (const c of res.clips) nextSel[c.candidate.id] = true;
@@ -359,6 +531,18 @@ export default function App() {
       setErrorMsg(String(err));
     } finally {
       setBusy(false);
+    }
+  };
+
+  const requestAnalysis = () => {
+    if (!vodPath.trim()) {
+      setErrorMsg("Selecciona primero tu archivo VOD (.mkv / .mp4).");
+      return;
+    }
+    if (rememberedProviderId) {
+      void runAnalysis(rememberedProviderId, false);
+    } else {
+      setPickerState({ mode: "analyze" });
     }
   };
 
@@ -381,7 +565,7 @@ export default function App() {
     }
   };
 
-  const handleEnhanceSubtitlesAi = async () => {
+  const runEnhanceSubtitlesAi = async (providerId: string) => {
     if (!isTauriEnv() || !activeClip || segments.length === 0) return;
     setAiSubBusy(true);
     setErrorMsg(null);
@@ -391,6 +575,8 @@ export default function App() {
           segments,
           clip_start_ms: activeClip.start_ms,
           clip_end_ms: activeClip.end_ms,
+          vod_hash: metadata?.hash ?? null,
+          selected_provider_id: providerId,
           tools,
         },
       });
@@ -400,7 +586,6 @@ export default function App() {
         setSegments((prev) =>
           prev.map((seg) => {
             const patched = patchMap.get(seg.id);
-            // Clear stale raw word tokens so the AI-polished wording & punctuation render in .ass
             return patched ? { ...seg, text: patched, words: [] } : seg;
           })
         );
@@ -414,6 +599,15 @@ export default function App() {
       setErrorMsg(`Error mejorando subtítulos con IA: ${String(err)}`);
     } finally {
       setAiSubBusy(false);
+    }
+  };
+
+  const handleEnhanceSubtitlesAi = () => {
+    if (!isTauriEnv() || !activeClip || segments.length === 0) return;
+    if (rememberedProviderId) {
+      void runEnhanceSubtitlesAi(rememberedProviderId);
+    } else {
+      setPickerState({ mode: "subtitles", clipLabel: activeClip.candidate.id });
     }
   };
 
@@ -432,7 +626,11 @@ export default function App() {
     setSelectedIds({ [activeClip.candidate.id]: true });
   };
 
-  const runExport = async (toExport: ResolvedClip[]) => {
+  const runExport = async (
+    toExport: ResolvedClip[],
+    providerId: string,
+    applyAiSubtitlePolish: boolean
+  ) => {
     if (!metadata || !isTauriEnv()) return;
     if (toExport.length === 0) {
       setErrorMsg("Selecciona al menos un clip específico para exportar.");
@@ -477,7 +675,7 @@ export default function App() {
     };
 
     try {
-      await invoke("export_clips", {
+      const res = await invoke<{ usage?: TokenUsageReport | null }>("export_clips", {
         req: {
           vod_path: metadata.source_path,
           vod_hash: metadata.hash,
@@ -488,9 +686,14 @@ export default function App() {
           ffmpeg_bin: tools.ffmpeg_bin,
           whisper_bin: tools.whisper_bin,
           whisper_model: tools.whisper_model,
+          llama_server_bin: tools.llama_server_bin,
+          llama_model: tools.llama_model,
           language,
+          selected_provider_id: providerId,
+          apply_ai_subtitle_polish: applyAiSubtitlePolish,
         },
       });
+      if (res?.usage) setUsageReport(res.usage);
     } catch (err) {
       setErrorMsg(String(err));
     } finally {
@@ -499,14 +702,37 @@ export default function App() {
     }
   };
 
-  const handleExportSelected = async () => {
+  const handleExportSelected = () => {
     const toExport = clips.filter((c) => selectedIds[c.candidate.id]);
-    await runExport(toExport);
+    if (toExport.length === 0) {
+      setErrorMsg("Selecciona al menos un clip específico para exportar.");
+      return;
+    }
+    if (rememberedProviderId) {
+      void runExport(toExport, rememberedProviderId, rememberedExportPolish);
+    } else {
+      setPickerState({
+        mode: "export",
+        clipList: toExport,
+        clipLabel:
+          toExport.length === 1
+            ? toExport[0].candidate.id
+            : `${toExport.length} clips`,
+      });
+    }
   };
 
-  const handleExportSingleClip = async (clip: ResolvedClip) => {
+  const handleExportSingleClip = (clip: ResolvedClip) => {
     setActiveClipId(clip.candidate.id);
-    await runExport([clip]);
+    if (rememberedProviderId) {
+      void runExport([clip], rememberedProviderId, rememberedExportPolish);
+    } else {
+      setPickerState({
+        mode: "export",
+        clipList: [clip],
+        clipLabel: clip.candidate.id,
+      });
+    }
   };
 
   const handleCancel = async () => {
@@ -687,7 +913,7 @@ export default function App() {
                 <button
                   type="button"
                   disabled={busy || !vodPath}
-                  onClick={() => runAnalysis(false)}
+                  onClick={requestAnalysis}
                   className="liquid-btn-primary inline-flex items-center gap-2 rounded-full px-5 py-2 text-xs font-bold transition-all disabled:opacity-40"
                 >
                   <Sparkles className="h-3.5 w-3.5" />
@@ -867,6 +1093,8 @@ export default function App() {
           {/* TAB 2: Viral Clips Queue + Fine Timeline Trimmer */}
           {activeTab === "clips" && (
             <div className="space-y-3.5">
+              {usageReport && <TokenUsageCard usage={usageReport} />}
+
               {activeClip && (
                 <Timeline
                   clip={activeClip}
@@ -959,6 +1187,8 @@ export default function App() {
           {/* TAB 3: AI Subtitles Studio + AMD AMF Export + Approximate Edit Progress Bar */}
           {activeTab === "export" && (
             <div className="space-y-3.5">
+              {usageReport && <TokenUsageCard usage={usageReport} />}
+
               <SubtitleStudio
                 enabled={burnSubtitles}
                 preset={subtitlePreset}
@@ -1229,7 +1459,43 @@ export default function App() {
         onCancel={handleCancel}
       />
 
-      {/* Settings Liquid Glass Modal */}
+      {/* Provider Picker Modal (Local Vulkan vs Gemini / External API) */}
+      {pickerState && (
+        <ProviderPickerModal
+          mode={pickerState.mode}
+          providers={providers}
+          defaultProviderId={rememberedProviderId ?? "local"}
+          clipLabel={pickerState.clipLabel}
+          onClose={() => setPickerState(null)}
+          onOpenSettings={() => {
+            setSettingsTab("providers");
+            setShowSettings(true);
+          }}
+          onConfirm={({ providerId, applyAiSubtitlePolish, rememberForSession }) => {
+            const current = pickerState;
+            setPickerState(null);
+            if (rememberForSession) {
+              setRememberedProviderId(providerId);
+              if (current.mode === "export") {
+                setRememberedExportPolish(applyAiSubtitlePolish);
+              }
+            }
+            if (current.mode === "analyze") {
+              void runAnalysis(providerId, false);
+            } else if (current.mode === "subtitles") {
+              void runEnhanceSubtitlesAi(providerId);
+            } else {
+              void runExport(
+                current.clipList ?? clips.filter((c) => selectedIds[c.candidate.id]),
+                providerId,
+                applyAiSubtitlePolish
+              );
+            }
+          }}
+        />
+      )}
+
+      {/* Settings Liquid Glass Modal (External AI APIs + Local Engines) */}
       {showSettings && (
         <div
           onClick={() => setShowSettings(false)}
@@ -1237,85 +1503,366 @@ export default function App() {
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="liquid-glass w-full max-w-2xl rounded-3xl p-5 space-y-4"
+            className="liquid-glass w-full max-w-3xl max-h-[88vh] overflow-y-auto rounded-3xl p-5 space-y-4"
           >
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 className="text-sm font-bold text-white">
-                  Motores Locales y Rutas (Vulkan / AMF)
+                  Ajustes de IA y Motores Locales
                 </h2>
                 <p className="text-[11px] text-white/50">
-                  Preconfigurado para tu RX 9060 XT · edítalo solo si cambias de modelo
+                  Las API Keys se guardan solo en tu equipo (%APPDATA%\REshort\providers.json)
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setShowSettings(false)}
-                className="flex h-8 w-8 items-center justify-center rounded-full bg-white/10 text-white/75 hover:bg-white/20"
-              >
-                <X className="h-4 w-4" />
-              </button>
+              <div className="flex items-center gap-2">
+                <div className="flex rounded-full border border-white/12 bg-black/35 p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setSettingsTab("providers")}
+                    className={`rounded-full px-3 py-1 font-medium transition ${
+                      settingsTab === "providers"
+                        ? "bg-white text-zinc-950"
+                        : "text-white/60 hover:text-white"
+                    }`}
+                  >
+                    APIs Externas / IA
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSettingsTab("local")}
+                    className={`rounded-full px-3 py-1 font-medium transition ${
+                      settingsTab === "local"
+                        ? "bg-white text-zinc-950"
+                        : "text-white/60 hover:text-white"
+                    }`}
+                  >
+                    Motores Locales
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowSettings(false)}
+                  className="flex h-8 w-8 items-center justify-center rounded-full bg-white/10 text-white/75 hover:bg-white/20"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
             </div>
 
-            <div className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
-              <label className="space-y-1">
-                <span className="text-white/60">Binario whisper-cli (Vulkan)</span>
-                <input
-                  type="text"
-                  value={tools.whisper_bin}
-                  onChange={(e) => setTools({ ...tools, whisper_bin: e.target.value })}
-                  className="w-full rounded-xl border border-white/12 bg-black/40 px-3 py-2 text-white"
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="text-white/60">Modelo Whisper GGML</span>
-                <input
-                  type="text"
-                  value={tools.whisper_model}
-                  onChange={(e) => setTools({ ...tools, whisper_model: e.target.value })}
-                  className="w-full rounded-xl border border-white/12 bg-black/40 px-3 py-2 text-white"
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="text-white/60">Modelo Silero VAD</span>
-                <input
-                  type="text"
-                  value={tools.vad_model ?? ""}
-                  onChange={(e) =>
-                    setTools({ ...tools, vad_model: e.target.value.trim() || null })
-                  }
-                  className="w-full rounded-xl border border-white/12 bg-black/40 px-3 py-2 text-white"
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="text-white/60">Binario llama-server (Vulkan)</span>
-                <input
-                  type="text"
-                  value={tools.llama_server_bin}
-                  onChange={(e) => setTools({ ...tools, llama_server_bin: e.target.value })}
-                  className="w-full rounded-xl border border-white/12 bg-black/40 px-3 py-2 text-white"
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="text-white/60">Modelo LLM GGUF (Qwen3-14B)</span>
-                <input
-                  type="text"
-                  value={tools.llama_model}
-                  onChange={(e) => setTools({ ...tools, llama_model: e.target.value })}
-                  className="w-full rounded-xl border border-white/12 bg-black/40 px-3 py-2 text-white"
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="text-white/60">Chat / Marcadores JSON (opcional)</span>
-                <input
-                  type="text"
-                  value={chatPath}
-                  onChange={(e) => setChatPath(e.target.value)}
-                  placeholder="Ruta opcional de chat Twitch..."
-                  className="w-full rounded-xl border border-white/12 bg-black/40 px-3 py-2 text-white"
-                />
-              </label>
-            </div>
+            {settingsTab === "providers" ? (
+              <div className="space-y-4">
+                {rememberedProviderId && (
+                  <div className="flex items-center justify-between rounded-xl border border-amber-400/30 bg-amber-400/10 px-3 py-2 text-[11px] text-amber-200">
+                    <span>
+                      Recordando proveedor para esta sesión:{" "}
+                      <strong>
+                        {providers.find((p) => p.id === rememberedProviderId)?.name ??
+                          rememberedProviderId}
+                      </strong>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setRememberedProviderId(null)}
+                      className="underline hover:text-white"
+                    >
+                      Volver a preguntar siempre
+                    </button>
+                  </div>
+                )}
+
+                {/* Existing Providers */}
+                <div className="space-y-2">
+                  {providers.map((p) => {
+                    const isLocal = p.kind === "local_vulkan";
+                    const tr = testResults[p.id];
+                    return (
+                      <div
+                        key={p.id}
+                        className="rounded-2xl border border-white/10 bg-black/30 p-3 space-y-2"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            {isLocal ? (
+                              <Cpu className="h-4 w-4 shrink-0 text-emerald-300" />
+                            ) : (
+                              <Cloud className="h-4 w-4 shrink-0 text-sky-300" />
+                            )}
+                            <div className="min-w-0">
+                              <p className="truncate text-xs font-semibold text-white">
+                                {p.name}
+                              </p>
+                              <p className="truncate font-mono text-[10px] text-white/50">
+                                {p.model}
+                                {p.api_key_preview ? ` · Key ${p.api_key_preview}` : ""}
+                              </p>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={testingId === p.id}
+                              onClick={() => handleTestProvider(p.id)}
+                              className="rounded-full border border-white/15 bg-white/10 px-3 py-1 text-[10px] font-medium text-white hover:bg-white/20 disabled:opacity-40"
+                            >
+                              {testingId === p.id ? "Probando..." : "Probar"}
+                            </button>
+                            {!isLocal && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setProviderDraft({
+                                      id: p.id,
+                                      name: p.name,
+                                      kind: p.kind,
+                                      base_url: p.base_url,
+                                      model: p.model,
+                                      api_key: "",
+                                      inCost: p.input_cost_per_million?.toString() ?? "",
+                                      outCost: p.output_cost_per_million?.toString() ?? "",
+                                    })
+                                  }
+                                  className="rounded-full border border-white/12 bg-white/5 px-2.5 py-1 text-[10px] text-white/75 hover:text-white"
+                                >
+                                  Editar
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteProvider(p.id)}
+                                  className="flex h-6 w-6 items-center justify-center rounded-full border border-rose-400/30 bg-rose-500/10 text-rose-300 hover:bg-rose-500/25"
+                                  title="Eliminar proveedor"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+
+                        {tr && (
+                          <p
+                            className={`text-[10px] font-mono ${
+                              tr.ok ? "text-emerald-300" : "text-rose-300"
+                            }`}
+                          >
+                            {tr.ok ? "OK" : "ERROR"} ({tr.latency_ms} ms): {tr.message}
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Add / Edit External API Form */}
+                <div className="rounded-2xl border border-white/12 bg-white/[0.03] p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-white">
+                      {providerDraft.id ? "Editar proveedor externo" : "Añadir API externa"}
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {PROVIDER_PRESETS.map((pr) => (
+                        <button
+                          key={pr.label}
+                          type="button"
+                          onClick={() =>
+                            setProviderDraft({
+                              id: "",
+                              name: pr.name,
+                              kind: pr.kind,
+                              base_url: pr.base_url,
+                              model: pr.model,
+                              api_key: "",
+                              inCost: pr.inCost,
+                              outCost: pr.outCost,
+                            })
+                          }
+                          className="rounded-full border border-white/12 bg-white/5 px-2.5 py-0.5 text-[10px] text-white/75 hover:border-amber-400/50 hover:text-white"
+                        >
+                          {pr.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-2.5 text-xs sm:grid-cols-2">
+                    <label className="space-y-1">
+                      <span className="text-white/55">Nombre</span>
+                      <input
+                        type="text"
+                        value={providerDraft.name}
+                        onChange={(e) =>
+                          setProviderDraft({ ...providerDraft, name: e.target.value })
+                        }
+                        className="w-full rounded-xl border border-white/12 bg-black/40 px-3 py-2 text-white"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-white/55">Tipo de API</span>
+                      <select
+                        value={providerDraft.kind}
+                        onChange={(e) =>
+                          setProviderDraft({
+                            ...providerDraft,
+                            kind: e.target.value as AiProviderKind,
+                          })
+                        }
+                        className="w-full rounded-xl border border-white/12 bg-black/40 px-3 py-2 text-white"
+                      >
+                        <option value="gemini" className="bg-zinc-900">
+                          Google Gemini (Interactions API)
+                        </option>
+                        <option value="open_ai_compatible" className="bg-zinc-900">
+                          OpenAI-compatible (OpenRouter / Groq / Custom)
+                        </option>
+                      </select>
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-white/55">URL Base</span>
+                      <input
+                        type="text"
+                        value={providerDraft.base_url}
+                        onChange={(e) =>
+                          setProviderDraft({ ...providerDraft, base_url: e.target.value })
+                        }
+                        className="w-full rounded-xl border border-white/12 bg-black/40 px-3 py-2 text-white font-mono text-[11px]"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-white/55">Modelo</span>
+                      <input
+                        type="text"
+                        value={providerDraft.model}
+                        onChange={(e) =>
+                          setProviderDraft({ ...providerDraft, model: e.target.value })
+                        }
+                        className="w-full rounded-xl border border-white/12 bg-black/40 px-3 py-2 text-white font-mono text-[11px]"
+                      />
+                    </label>
+                    <label className="space-y-1 sm:col-span-2">
+                      <span className="text-white/55">
+                        API Key {providerDraft.id ? "(déjalo vacío para mantener la guardada)" : ""}
+                      </span>
+                      <input
+                        type="password"
+                        value={providerDraft.api_key}
+                        onChange={(e) =>
+                          setProviderDraft({ ...providerDraft, api_key: e.target.value })
+                        }
+                        placeholder="AIza... / sk-..."
+                        className="w-full rounded-xl border border-white/12 bg-black/40 px-3 py-2 text-white font-mono text-[11px]"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-white/55">Coste Input USD / 1M tok (opcional)</span>
+                      <input
+                        type="number"
+                        step="0.01"
+                        value={providerDraft.inCost}
+                        onChange={(e) =>
+                          setProviderDraft({ ...providerDraft, inCost: e.target.value })
+                        }
+                        placeholder="0.50"
+                        className="w-full rounded-xl border border-white/12 bg-black/40 px-3 py-2 text-white"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-white/55">Coste Output USD / 1M tok (opcional)</span>
+                      <input
+                        type="number"
+                        step="0.01"
+                        value={providerDraft.outCost}
+                        onChange={(e) =>
+                          setProviderDraft({ ...providerDraft, outCost: e.target.value })
+                        }
+                        placeholder="3.00"
+                        className="w-full rounded-xl border border-white/12 bg-black/40 px-3 py-2 text-white"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="flex justify-end gap-2">
+                    {providerDraft.id && (
+                      <button
+                        type="button"
+                        onClick={() => setProviderDraft({ ...providerDraft, id: "", api_key: "" })}
+                        className="rounded-full border border-white/12 bg-white/5 px-3 py-1.5 text-xs text-white/75"
+                      >
+                        Cancelar edición
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleSaveProvider}
+                      className="liquid-btn-primary inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-bold"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      {providerDraft.id ? "Actualizar proveedor" : "Guardar proveedor"}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
+                <label className="space-y-1">
+                  <span className="text-white/60">Binario whisper-cli (Vulkan)</span>
+                  <input
+                    type="text"
+                    value={tools.whisper_bin}
+                    onChange={(e) => setTools({ ...tools, whisper_bin: e.target.value })}
+                    className="w-full rounded-xl border border-white/12 bg-black/40 px-3 py-2 text-white"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-white/60">Modelo Whisper GGML</span>
+                  <input
+                    type="text"
+                    value={tools.whisper_model}
+                    onChange={(e) => setTools({ ...tools, whisper_model: e.target.value })}
+                    className="w-full rounded-xl border border-white/12 bg-black/40 px-3 py-2 text-white"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-white/60">Modelo Silero VAD</span>
+                  <input
+                    type="text"
+                    value={tools.vad_model ?? ""}
+                    onChange={(e) =>
+                      setTools({ ...tools, vad_model: e.target.value.trim() || null })
+                    }
+                    className="w-full rounded-xl border border-white/12 bg-black/40 px-3 py-2 text-white"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-white/60">Binario llama-server (Vulkan)</span>
+                  <input
+                    type="text"
+                    value={tools.llama_server_bin}
+                    onChange={(e) => setTools({ ...tools, llama_server_bin: e.target.value })}
+                    className="w-full rounded-xl border border-white/12 bg-black/40 px-3 py-2 text-white"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-white/60">Modelo LLM GGUF (Qwen3-14B)</span>
+                  <input
+                    type="text"
+                    value={tools.llama_model}
+                    onChange={(e) => setTools({ ...tools, llama_model: e.target.value })}
+                    className="w-full rounded-xl border border-white/12 bg-black/40 px-3 py-2 text-white"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-white/60">Chat / Marcadores JSON (opcional)</span>
+                  <input
+                    type="text"
+                    value={chatPath}
+                    onChange={(e) => setChatPath(e.target.value)}
+                    placeholder="Ruta opcional de chat Twitch..."
+                    className="w-full rounded-xl border border-white/12 bg-black/40 px-3 py-2 text-white"
+                  />
+                </label>
+              </div>
+            )}
           </div>
         </div>
       )}
